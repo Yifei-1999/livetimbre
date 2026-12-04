@@ -8,8 +8,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from livetimbre.engine import AudioEngine
+from livetimbre.models import ModelLibrary
 from livetimbre.presets import PresetStore, Timbre, load_settings, save_settings
 from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE
+from livetimbre.route import plan_route
 
 UI_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
@@ -20,7 +22,10 @@ class AppServer:
         self.port = port
         self.engine = AudioEngine()
         self.store = PresetStore()
+        self.library = ModelLibrary()
         self.settings = load_settings()
+        self.voice_mode = _voice_mode(self.settings.get("voiceMode"))
+        self.model_name = self.settings.get("model") if isinstance(self.settings.get("model"), str) else ""
         self._restore_last_timbre()
         handler = self._handler_class()
         self.httpd = ThreadingHTTPServer((host, port), handler)
@@ -102,6 +107,9 @@ class AppServer:
                 if parsed.path == "/api/levels":
                     self._json(200, {"input": app.engine.input_rms, "output": app.engine.output_rms, "running": app.engine.running})
                     return
+                if parsed.path == "/api/models":
+                    self._json(200, {"models": app.library.list_models(), "voice": app.voice_state()})
+                    return
                 self._json(404, {"error": "没有这个接口"})
 
             def _post(self) -> None:
@@ -114,6 +122,14 @@ class AppServer:
                 if parsed.path == "/api/stop":
                     app.engine.stop()
                     self._json(200, app.state())
+                    return
+                if parsed.path == "/api/models":
+                    added = app.library.add(str(payload.get("path", "")))
+                    self._json(200, {"model": added})
+                    return
+                if parsed.path == "/api/voice":
+                    app.set_voice(str(payload.get("mode", "")), payload.get("model"))
+                    self._json(200, app.voice_state())
                     return
                 if parsed.path in ("/api/audition", "/api/presets"):
                     timbre = Timbre.from_dict(payload)
@@ -152,12 +168,25 @@ class AppServer:
         return Handler
 
     def start_from(self, payload: dict) -> None:
+        if self.voice_mode == "model":
+            if not self.model_name:
+                raise ValueError("要先选择一个模型")
+            try:
+                readiness = self.library.readiness(self.model_name)
+            except KeyError as exc:
+                raise ValueError("没有这个模型") from exc
+            if not readiness["ready"]:
+                raise ValueError(readiness["detail"])
+        chosen = {
+            "inputDevice": _device(payload.get("inputDevice", self.settings.get("inputDevice"))),
+            "outputDevice": _device(payload.get("outputDevice", self.settings.get("outputDevice"))),
+            "monitorDevice": _device(payload.get("monitorDevice", self.settings.get("monitorDevice"))),
+        }
+        route = plan_route(self.engine.list_devices(), chosen)
+        if not route["ready"]:
+            raise ValueError(route["message"])
         try:
-            self.engine.start(
-                _device(payload.get("inputDevice", self.settings.get("inputDevice"))),
-                _device(payload.get("outputDevice", self.settings.get("outputDevice"))),
-                _device(payload.get("monitorDevice", self.settings.get("monitorDevice"))),
-            )
+            self.engine.start(route["inputDevice"], route["outputDevice"], route["monitorDevice"])
         except Exception as exc:
             self.engine.last_error = str(exc)
             raise
@@ -165,7 +194,43 @@ class AppServer:
         self.settings["outputDevice"] = self.engine.output_device
         self.settings["monitorDevice"] = self.engine.monitor_device
         self.settings["lastPreset"] = self.engine.current_timbre().name
+        self.settings["voiceMode"] = self.voice_mode
+        self.settings["model"] = self.model_name
         save_settings(self.settings)
+
+    def set_voice(self, mode: str, model) -> None:
+        mode = _voice_mode(mode)
+        if mode == "model":
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("要选择一个模型")
+            try:
+                self.library.get(model.strip())
+            except KeyError as exc:
+                raise ValueError("没有这个模型") from exc
+            self.model_name = model.strip()
+        self.voice_mode = mode
+        if mode == "parametric":
+            self.model_name = ""
+        self.settings["voiceMode"] = self.voice_mode
+        self.settings["model"] = self.model_name
+        save_settings(self.settings)
+
+    def voice_state(self) -> dict:
+        selected = None
+        if self.model_name:
+            try:
+                selected = self.library.readiness(self.model_name)
+            except KeyError:
+                selected = None
+        return {"mode": self.voice_mode, "model": selected, "models": self.library.list_models()}
+
+    def _route(self) -> dict:
+        chosen = {
+            "inputDevice": self.engine.input_device if self.engine.running else self.settings.get("inputDevice"),
+            "outputDevice": self.engine.output_device if self.engine.running else self.settings.get("outputDevice"),
+            "monitorDevice": self.engine.monitor_device if self.engine.running else self.settings.get("monitorDevice"),
+        }
+        return plan_route(self.engine.list_devices(), chosen)
 
     def state(self) -> dict:
         timbre = self.engine.current_timbre()
@@ -183,7 +248,15 @@ class AppServer:
             "latencyMs": latency_ms,
             "bufferMs": buffer_ms,
             "levels": {"input": self.engine.input_rms, "output": self.engine.output_rms},
+            "route": self._route(),
+            "voice": self.voice_state(),
         }
+
+
+def _voice_mode(value) -> str:
+    if value == "model":
+        return "model"
+    return "parametric"
 
 
 def _device(value) -> int | None:

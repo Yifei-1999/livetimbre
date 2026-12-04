@@ -37,7 +37,27 @@
 }
 ```
 
-未运行时，三个设备字段来自 `settings.json`。运行中来自正在使用的设备。`null` 表示系统默认设备。
+未运行时，三个设备字段来自 `settings.json`。运行中来自正在使用的设备。`route` 是自动选中的虚拟麦方案：有虚拟声卡时 `ready` 为真，并把推流输出指到它的播放端。`voice.mode` 为 `parametric` 或 `model`。
+
+## GET /api/models
+
+列出本机模型库。权重大小不进这个接口，只返回名字、种类和路径。
+
+## POST /api/models
+
+```json
+{ "path": "D:\\voices\\角色.pth" }
+```
+
+记下已有的 `.pth` 或 `.onnx` 文件，不复制权重。
+
+## POST /api/voice
+
+```json
+{ "mode": "model", "model": "角色" }
+```
+
+`mode` 为 `parametric` 时回到参数音色。模型还不能推理时，可以记下选择，但 `POST /api/start` 会拒绝，避免直播间听到的仍是参数音色。
 
 `latencyMs` 是相位声码器的算法延迟。`bufferMs` 是一块音频的时长。
 
