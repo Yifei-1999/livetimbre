@@ -190,6 +190,14 @@
     <aside>
       <h2>音色</h2>
       <div id="presets"></div>
+      <h2>模型音色</h2>
+      <p id="model-status" class="hint">参数音色正在使用。</p>
+      <div id="models"></div>
+      <div class="savebar">
+        <input id="model-path" type="text" placeholder="RVC 模型路径，.onnx 或 .pth" />
+        <button id="model-add" class="ghost" type="button">加入模型</button>
+        <button id="model-off" class="ghost" type="button">用参数音色</button>
+      </div>
     </aside>
     <section>
       <div class="controls">
@@ -237,6 +245,7 @@
     <aside>
       <h2>设备</h2>
       <div class="devices">
+        <p id="route" class="hint">正在识别虚拟麦克风。</p>
         <label for="input-device">麦克风</label>
         <select id="input-device"></select>
         <label for="output-device">输出到虚拟麦</label>
@@ -254,7 +263,7 @@
     </aside>
   </main>
   <footer>
-    输出选 VB-Cable 的 Input，OBS 或直播伴侣里把麦克风选成 CABLE Output。监听选你的耳机，就能自己听、直播间听另一路。
+    推流麦由软件自动选择。直播软件里把麦克风选成提示里的采集端。监听选耳机，自己听一路，直播间听另一路。
     页面在前台时，数字键 1 到 9 切换列表里的音色。调好的参数在「保存到本机」之后写到本机 AppData，不会进 Git 仓库。
   </footer>
   <script>
@@ -390,7 +399,7 @@
         select.replaceChildren();
         const fallback = document.createElement("option");
         fallback.value = "";
-        fallback.textContent = "系统默认";
+        fallback.textContent = id === "output-device" ? "自动选择虚拟麦" : "系统默认";
         select.appendChild(fallback);
         for (const device of devices) {
           if (device[kind] < 1) continue;
@@ -434,11 +443,14 @@
       presets = presetData.presets;
       renderPresets();
       applyTimbre(state.timbre, presets.find((item) => item.name === state.timbre.name)?.source || "user");
+      const route = state.route || {};
       fillDevices(deviceData.devices, {
-        "input-device": state.inputDevice,
-        "output-device": state.outputDevice,
-        "monitor-device": state.monitorDevice,
+        "input-device": state.inputDevice ?? route.inputDevice,
+        "output-device": state.outputDevice ?? route.outputDevice,
+        "monitor-device": state.monitorDevice ?? route.monitorDevice,
       });
+      $("route").textContent = route.message || "";
+      renderModels(state.voice || { mode: "parametric", model: null });
       $("latency").innerHTML = `算法延迟 <strong>${state.latencyMs} ms</strong><br>缓冲 ${state.bufferMs} ms`;
       if (state.error) showError(state.error);
       await refreshLevels();
@@ -465,6 +477,71 @@
         }
         showError("");
         await refreshLevels();
+      } catch (error) {
+        showError(error.message);
+      }
+    });
+
+    function renderModels(voice) {
+      const selected = voice.model;
+      $("model-status").textContent = voice.mode === "model" && selected
+        ? selected.detail
+        : "参数音色正在使用。加入 RVC 模型后可以切换，权重只留在本机。";
+      const root = $("models");
+      root.replaceChildren();
+      for (const model of voice.models || []) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "preset";
+        button.classList.toggle("active", voice.mode === "model" && selected && selected.name === model.name);
+        const title = document.createElement("strong");
+        title.textContent = model.name;
+        const note = document.createElement("small");
+        note.textContent = model.exists ? model.kind : "文件不在了";
+        button.append(title, note);
+        button.addEventListener("click", () => chooseModel(model.name));
+        root.appendChild(button);
+      }
+    }
+
+    async function loadModels(voice) {
+      const listed = await api("/api/models");
+      renderModels({ ...(voice || listed.voice), models: listed.models });
+    }
+
+    async function chooseModel(name) {
+      const voice = await api("/api/voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "model", model: name }),
+      });
+      await loadModels(voice);
+    }
+
+    $("model-add").addEventListener("click", async () => {
+      try {
+        await api("/api/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: $("model-path").value.trim() }),
+        });
+        $("model-path").value = "";
+        await loadModels();
+        showError("");
+      } catch (error) {
+        showError(error.message);
+      }
+    });
+
+    $("model-off").addEventListener("click", async () => {
+      try {
+        const voice = await api("/api/voice", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "parametric" }),
+        });
+        await loadModels(voice);
+        showError("");
       } catch (error) {
         showError(error.message);
       }
