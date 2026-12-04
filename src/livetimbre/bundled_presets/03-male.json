@@ -1,0 +1,11 @@
+{
+  "name": "男声",
+  "pitchSemitones": -6.5,
+  "formant": 0.76,
+  "gateThresholdDb": -46,
+  "presenceDb": -1.5,
+  "mix": 1,
+  "room": 0.04,
+  "edge": 0,
+  "note": "音高和共振峰一起下移，胸腔感更重。"
+}

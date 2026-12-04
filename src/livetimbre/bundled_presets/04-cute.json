@@ -1,0 +1,11 @@
+{
+  "name": "可爱",
+  "pitchSemitones": 9.0,
+  "formant": 1.5,
+  "gateThresholdDb": -48,
+  "presenceDb": 4.0,
+  "mix": 1,
+  "room": 0.02,
+  "edge": 0.28,
+  "note": "比女声更小、更亮。夸张旋钮给一点动画感。"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "御姐",
+  "pitchSemitones": 2.5,
+  "formant": 1.1,
+  "gateThresholdDb": -48,
+  "presenceDb": 1.2,
+  "mix": 1,
+  "room": 0.05,
+  "edge": 0.04,
+  "note": "成年、偏低的女声。音高只抬一点，避免发尖。"
+}

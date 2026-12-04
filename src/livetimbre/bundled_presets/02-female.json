@@ -1,0 +1,11 @@
+{
+  "name": "女声",
+  "pitchSemitones": 5.0,
+  "formant": 1.24,
+  "gateThresholdDb": -48,
+  "presenceDb": 2.5,
+  "mix": 1,
+  "room": 0.03,
+  "edge": 0.08,
+  "note": "音高和共振峰一起上移，听感是成年女声，不是把原声加快。"
+}

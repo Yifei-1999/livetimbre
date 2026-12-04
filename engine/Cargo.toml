@@ -1,0 +1,13 @@
+[package]
+name = "livetimbre-dsp"
+version = "0.1.0"
+edition = "2021"
+description = "Pitch and formant engine for LiveTimbre"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[build-dependencies]
+cc = "1"

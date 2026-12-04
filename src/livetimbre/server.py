@@ -1,0 +1,192 @@
+"""Local-only HTTP UI. Audio never leaves this machine."""
+
+from __future__ import annotations
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from livetimbre.engine import AudioEngine
+from livetimbre.presets import PresetStore, Timbre, load_settings, save_settings
+from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE
+
+UI_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
+
+
+class AppServer:
+    def __init__(self, host: str = "127.0.0.1", port: int = 8731):
+        self.host = host
+        self.port = port
+        self.engine = AudioEngine()
+        self.store = PresetStore()
+        self.settings = load_settings()
+        self._restore_last_timbre()
+        handler = self._handler_class()
+        self.httpd = ThreadingHTTPServer((host, port), handler)
+
+    def serve(self) -> None:
+        try:
+            self.httpd.serve_forever()
+        finally:
+            self.engine.stop()
+            self.httpd.server_close()
+
+    def _restore_last_timbre(self) -> None:
+        name = self.settings.get("lastPreset")
+        if not isinstance(name, str) or not name:
+            name = "原声"
+        try:
+            self.engine.set_timbre(self.store.get(name))
+        except KeyError:
+            try:
+                self.engine.set_timbre(self.store.get("原声"))
+            except KeyError:
+                pass
+
+    def _handler_class(self):
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                try:
+                    self._get()
+                except Exception as exc:
+                    self._json(500, {"error": str(exc)})
+
+            def do_POST(self) -> None:
+                try:
+                    self._post()
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._json(500, {"error": str(exc)})
+
+            def do_DELETE(self) -> None:
+                try:
+                    parsed = urlparse(self.path)
+                    if parsed.path != "/api/presets":
+                        self._json(404, {"error": "没有这个接口"})
+                        return
+                    name = parse_qs(parsed.query).get("name", [""])[0]
+                    app.store.delete_user(name)
+                    self._json(200, {"ok": True})
+                except KeyError:
+                    self._json(404, {"error": "这是自带音色，不能删除。另存一个名字即可。"})
+                except Exception as exc:
+                    self._json(500, {"error": str(exc)})
+
+            def _get(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path in ("/", "/index.html"):
+                    body = UI_PATH.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == "/api/state":
+                    self._json(200, app.state())
+                    return
+                if parsed.path == "/api/devices":
+                    self._json(200, {"devices": app.engine.list_devices()})
+                    return
+                if parsed.path == "/api/presets":
+                    self._json(200, {"presets": app.store.list_presets()})
+                    return
+                if parsed.path == "/api/levels":
+                    self._json(200, {"input": app.engine.input_rms, "output": app.engine.output_rms, "running": app.engine.running})
+                    return
+                self._json(404, {"error": "没有这个接口"})
+
+            def _post(self) -> None:
+                parsed = urlparse(self.path)
+                payload = self._body()
+                if parsed.path == "/api/start":
+                    app.start_from(payload)
+                    self._json(200, app.state())
+                    return
+                if parsed.path == "/api/stop":
+                    app.engine.stop()
+                    self._json(200, app.state())
+                    return
+                if parsed.path in ("/api/audition", "/api/presets"):
+                    timbre = Timbre.from_dict(payload)
+                    app.engine.set_timbre(timbre)
+                    if parsed.path == "/api/presets":
+                        stored = app.store.save_user(timbre)
+                        app.settings["lastPreset"] = stored.name
+                        save_settings(app.settings)
+                        self._json(200, {"preset": stored.to_dict(), "source": "user"})
+                        return
+                    self._json(200, {"timbre": timbre.to_dict()})
+                    return
+                self._json(404, {"error": "没有这个接口"})
+
+            def _body(self) -> dict:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length > 1_000_000:
+                    raise ValueError("文件过大")
+                if length <= 0:
+                    return {}
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("请求体必须是 JSON 对象")
+                return data
+
+            def _json(self, status: int, payload: dict) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+    def start_from(self, payload: dict) -> None:
+        try:
+            self.engine.start(
+                _device(payload.get("inputDevice", self.settings.get("inputDevice"))),
+                _device(payload.get("outputDevice", self.settings.get("outputDevice"))),
+                _device(payload.get("monitorDevice", self.settings.get("monitorDevice"))),
+            )
+        except Exception as exc:
+            self.engine.last_error = str(exc)
+            raise
+        self.settings["inputDevice"] = self.engine.input_device
+        self.settings["outputDevice"] = self.engine.output_device
+        self.settings["monitorDevice"] = self.engine.monitor_device
+        self.settings["lastPreset"] = self.engine.current_timbre().name
+        save_settings(self.settings)
+
+    def state(self) -> dict:
+        timbre = self.engine.current_timbre()
+        latency_ms = round(self.engine.processor.delay_samples / SAMPLE_RATE * 1000.0, 1)
+        buffer_ms = round(BLOCK_SIZE / SAMPLE_RATE * 1000.0, 1)
+        return {
+            "running": self.engine.running,
+            "error": self.engine.last_error,
+            "timbre": timbre.to_dict(),
+            "inputDevice": self.engine.input_device if self.engine.running else self.settings.get("inputDevice"),
+            "outputDevice": self.engine.output_device if self.engine.running else self.settings.get("outputDevice"),
+            "monitorDevice": self.engine.monitor_device if self.engine.running else self.settings.get("monitorDevice"),
+            "sampleRate": SAMPLE_RATE,
+            "dsp": self.engine.processor.backend,
+            "latencyMs": latency_ms,
+            "bufferMs": buffer_ms,
+            "levels": {"input": self.engine.input_rms, "output": self.engine.output_rms},
+        }
+
+
+def _device(value) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)

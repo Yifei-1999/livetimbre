@@ -1,0 +1,11 @@
+{
+  "name": "大叔",
+  "pitchSemitones": -8.0,
+  "formant": 0.7,
+  "gateThresholdDb": -44,
+  "presenceDb": -2.5,
+  "mix": 1,
+  "room": 0.08,
+  "edge": 0,
+  "note": "比男声更低、更宽，带一点房间。"
+}

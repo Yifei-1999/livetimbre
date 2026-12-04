@@ -1,0 +1,11 @@
+{
+  "name": "卡通",
+  "pitchSemitones": 14.0,
+  "formant": 1.72,
+  "gateThresholdDb": -46,
+  "presenceDb": 5.0,
+  "mix": 1,
+  "room": 0,
+  "edge": 0.62,
+  "note": "音高拉得更高，再加上较多夸张，适合配角和搞笑口吻。"
+}

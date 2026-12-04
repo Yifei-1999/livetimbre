@@ -1,0 +1,11 @@
+{
+  "name": "原声",
+  "pitchSemitones": 0,
+  "formant": 1,
+  "gateThresholdDb": -52,
+  "presenceDb": 0,
+  "mix": 1,
+  "room": 0,
+  "edge": 0,
+  "note": "你自己的声音，用来和女声、男声、可爱、卡通对照。"
+}
