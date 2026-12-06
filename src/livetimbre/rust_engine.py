@@ -27,12 +27,23 @@ class RustStretch:
         self.handle = dll.lt_create(c_uint32(sample_rate))
         if not self.handle:
             raise OSError("Rust 引擎没有创建成功")
-        self.latency = int(dll.lt_latency(self.handle))
         # The Python delay probe sizes itself from fft_size. Stretch latency is the real group delay.
-        self.fft_size = max(self.latency, 1024)
+        self._read_latency()
 
     def reset(self) -> None:
         self._dll.lt_reset(self.handle)
+        self._read_latency()
+
+    def set_profile(self, profile: str) -> None:
+        setter = getattr(self._dll, "lt_set_profile", None)
+        if setter is None:
+            return
+        setter(self.handle, c_uint32(1 if profile == "speech" else 0))
+        self._read_latency()
+
+    def _read_latency(self) -> None:
+        self.latency = int(self._dll.lt_latency(self.handle))
+        self.fft_size = max(self.latency, 1024)
 
     def process(self, samples: np.ndarray, semitones: float, formant: float) -> np.ndarray:
         block = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
@@ -74,6 +85,46 @@ class RustStretch:
             self.handle = None
 
 
+class RustDenoiser:
+    """One RNNoise state. Each call takes and returns one 480-sample frame."""
+
+    def __init__(self):
+        dll = _load()
+        if dll is None or getattr(dll, "lt_denoise_create", None) is None:
+            raise OSError(_LOAD_ERROR or "这个引擎还没有降噪")
+        self._dll = dll
+        self.frame_size = int(dll.lt_denoise_frame_size())
+        self.handle = dll.lt_denoise_create()
+        if not self.handle:
+            raise OSError("降噪没有创建成功")
+
+    def reset(self) -> None:
+        self._dll.lt_denoise_destroy(self.handle)
+        self.handle = self._dll.lt_denoise_create()
+        if not self.handle:
+            raise OSError("降噪没有创建成功")
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        block = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        output = np.empty(self.frame_size, dtype=np.float32)
+        if block.size < self.frame_size:
+            return output
+        self._dll.lt_denoise_process(
+            self.handle,
+            block.ctypes.data_as(POINTER(c_float)),
+            output.ctypes.data_as(POINTER(c_float)),
+            c_size_t(block.size),
+        )
+        return output.astype(np.float64, copy=False)
+
+    def __del__(self) -> None:
+        handle = getattr(self, "handle", None)
+        dll = getattr(self, "_dll", None)
+        if handle and dll is not None:
+            dll.lt_denoise_destroy(handle)
+            self.handle = None
+
+
 def _load() -> CDLL | None:
     global _DLL, _LOAD_ERROR
     if _DLL is not None:
@@ -97,6 +148,10 @@ def _load() -> CDLL | None:
         c_float,
         c_float,
     ]
+    if hasattr(dll, "lt_set_profile"):
+        dll.lt_set_profile.argtypes = [c_void_p, c_uint32]
+    else:
+        dll.lt_set_profile = None
     if hasattr(dll, "lt_process_stretch"):
         dll.lt_process_stretch.argtypes = [
             c_void_p,
@@ -109,6 +164,15 @@ def _load() -> CDLL | None:
         ]
     else:
         dll.lt_process_stretch = None
+    if hasattr(dll, "lt_denoise_create"):
+        dll.lt_denoise_create.argtypes = []
+        dll.lt_denoise_create.restype = c_void_p
+        dll.lt_denoise_destroy.argtypes = [c_void_p]
+        dll.lt_denoise_frame_size.argtypes = []
+        dll.lt_denoise_frame_size.restype = c_uint32
+        dll.lt_denoise_process.argtypes = [c_void_p, POINTER(c_float), POINTER(c_float), c_size_t]
+    else:
+        dll.lt_denoise_create = None
     _DLL = dll
     _LOAD_ERROR = ""
     return dll

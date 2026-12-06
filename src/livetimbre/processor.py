@@ -16,8 +16,14 @@ SAMPLE_RATE = 48000
 BLOCK_SIZE = 512
 FFT_SIZE = 1024
 HOP = 256
+SPEECH_FFT = 4096
+SPEECH_HOP = 1024
 SPEED_MIN = 0.8
 SPEED_MAX = 1.25
+PROFILE_LIVE = "live"
+PROFILE_SPEECH = "speech"
+# Speech mode keeps a little noise suppression even when the knob is at zero.
+SPEECH_DENOISE = 0.35
 # Live capture and playback stay the same length, so a speed other than 1
 # can only run until this much extra audio has piled up.
 SPEED_DELAY_CAP_SECONDS = 0.2
@@ -164,24 +170,40 @@ class NoiseGate:
         return output
 
 
-class PeakingEQ:
-    """One presence band around 3.2 kHz. 0 dB is a true bypass of the samples."""
-
-    def __init__(self, sample_rate: int, frequency: float = 3200.0):
-        self.sample_rate = sample_rate
-        self.frequency = frequency
+class Biquad:
+    def __init__(self):
+        self._b0 = 1.0
+        self._b1 = 0.0
+        self._b2 = 0.0
+        self._a1 = 0.0
+        self._a2 = 0.0
         self._z1 = 0.0
         self._z2 = 0.0
+        self._key: tuple | None = None
 
     def reset(self) -> None:
         self._z1 = 0.0
         self._z2 = 0.0
 
-    def process(self, samples: np.ndarray, gain_db: float) -> np.ndarray:
-        if abs(gain_db) < 0.05:
+    def set_coeffs(self, key: tuple, b0: float, b1: float, b2: float, a1: float, a2: float) -> None:
+        if key == self._key:
+            return
+        self._key = key
+        self._b0, self._b1, self._b2 = b0, b1, b2
+        self._a1, self._a2 = a1, a2
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        if (
+            abs(self._b0 - 1.0) < 1e-8
+            and abs(self._b1) < 1e-8
+            and abs(self._b2) < 1e-8
+            and abs(self._a1) < 1e-8
+            and abs(self._a2) < 1e-8
+        ):
             return samples
-        b0, b1, b2, a1, a2 = _peaking_coeffs(self.sample_rate, self.frequency, gain_db)
         output = np.empty_like(samples)
+        b0, b1, b2 = self._b0, self._b1, self._b2
+        a1, a2 = self._a1, self._a2
         z1, z2 = self._z1, self._z2
         for index, sample in enumerate(samples):
             value = float(sample)
@@ -193,29 +215,128 @@ class PeakingEQ:
         return output
 
 
-class SmallRoom:
-    def __init__(self, sample_rate: int, delay_ms: float = 28.0):
-        self.buffer = np.zeros(max(1, int(sample_rate * delay_ms / 1000.0)), dtype=np.float64)
+class ToneEQ:
+    """Low shelf, 3.2 kHz presence, and high shelf. 0 dB on a band leaves that band alone."""
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = sample_rate
+        self.low = Biquad()
+        self.mid = Biquad()
+        self.high = Biquad()
+
+    def reset(self) -> None:
+        self.low.reset()
+        self.mid.reset()
+        self.high.reset()
+
+    def process(self, samples: np.ndarray, low_db: float, presence_db: float, high_db: float) -> np.ndarray:
+        self.low.set_coeffs((round(low_db, 2), "low"), *_shelf_coeffs(self.sample_rate, 160.0, low_db, low=True))
+        self.mid.set_coeffs((round(presence_db, 2), "mid"), *_peaking_coeffs(self.sample_rate, 3200.0, presence_db))
+        self.high.set_coeffs((round(high_db, 2), "high"), *_shelf_coeffs(self.sample_rate, 8000.0, high_db, low=False))
+        return self.high.process(self.mid.process(self.low.process(samples)))
+
+
+class _Loop:
+    def __init__(self, length: int):
+        self.buffer = np.zeros(max(1, int(length)), dtype=np.float64)
         self.index = 0
 
     def reset(self) -> None:
         self.buffer.fill(0.0)
         self.index = 0
 
-    def process(self, samples: np.ndarray, amount: float) -> np.ndarray:
-        amount = float(amount)
-        output = np.empty_like(samples)
+    def mix(self, incoming: np.ndarray, feedback: float, allpass: bool) -> np.ndarray:
+        count = int(incoming.shape[0])
+        output = np.empty(count, dtype=np.float64)
         buffer = self.buffer
+        length = int(buffer.shape[0])
         index = self.index
-        length = buffer.shape[0]
-        for i, sample in enumerate(samples):
-            delayed = float(buffer[index])
-            buffer[index] = float(sample) + delayed * 0.42
-            index += 1
+        cursor = 0
+        while cursor < count:
+            take = min(length - index, count - cursor)
+            delayed = buffer[index : index + take].copy()
+            piece = incoming[cursor : cursor + take]
+            buffer[index : index + take] = piece + delayed * feedback
+            if allpass:
+                output[cursor : cursor + take] = delayed - piece * feedback
+            else:
+                output[cursor : cursor + take] = delayed
+            index += take
             if index >= length:
                 index = 0
-            output[i] = float(sample) * (1.0 - amount) + delayed * amount
+            cursor += take
         self.index = index
+        return output
+
+
+class SmallReverb:
+    """Eight combs and four allpasses, the Freeverb layout, scaled to this sample rate."""
+
+    def __init__(self, sample_rate: int):
+        scale = sample_rate / 44100.0
+        combs = (1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617)
+        allpasses = (556, 441, 341, 225)
+        self.combs = [_Loop(max(8, int(round(length * scale)))) for length in combs]
+        self.allpasses = [_Loop(max(8, int(round(length * scale)))) for length in allpasses]
+        self._damp = 0.0
+
+    def reset(self) -> None:
+        for line in self.combs:
+            line.reset()
+        for line in self.allpasses:
+            line.reset()
+        self._damp = 0.0
+
+    def process(self, samples: np.ndarray, amount: float) -> np.ndarray:
+        amount = float(amount)
+        if amount < 0.005 or samples.size == 0:
+            return samples
+        exciting = np.asarray(samples, dtype=np.float64) * 0.12
+        wet = np.zeros_like(exciting)
+        for comb in self.combs:
+            wet += comb.mix(exciting, 0.82, allpass=False)
+        wet, self._damp = _one_pole(wet, self._damp, 0.35)
+        for allpass in self.allpasses:
+            wet = allpass.mix(wet, 0.5, allpass=True)
+        return samples * (1.0 - amount) + wet * amount
+
+
+class Compressor:
+    """One envelope. Amount 0 is bypass; 1 is a speech compressor with a little makeup gain."""
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = sample_rate
+        self.env = 0.0
+        self.gain = 1.0
+
+    def reset(self) -> None:
+        self.env = 0.0
+        self.gain = 1.0
+
+    def process(self, samples: np.ndarray, amount: float) -> np.ndarray:
+        amount = float(amount)
+        if amount < 0.02 or samples.size == 0:
+            return samples
+        threshold_db = -24.0 + amount * 8.0
+        ratio = 1.0 + amount * 4.0
+        makeup = 10.0 ** (amount * 6.0 / 20.0)
+        attack = _coef(self.sample_rate, 6.0)
+        release = _coef(self.sample_rate, 120.0)
+        output = np.empty_like(samples)
+        env = self.env
+        gain = self.gain
+        for index, sample in enumerate(samples):
+            level = abs(float(sample))
+            coeff = attack if level > env else release
+            env = coeff * env + (1.0 - coeff) * level
+            level_db = 20.0 * np.log10(env) if env > 1e-8 else -80.0
+            over = max(0.0, level_db - threshold_db)
+            target = (10.0 ** ((-over * (1.0 - 1.0 / ratio)) / 20.0)) * makeup
+            gain_coeff = attack if target < gain else release
+            gain = gain_coeff * gain + (1.0 - gain_coeff) * target
+            output[index] = float(sample) * gain
+        self.env = env
+        self.gain = gain
         return output
 
 
@@ -271,23 +392,88 @@ class RateQueue:
         return chunk
 
 
+class SpeechDenoiser:
+    """RNNoise in front of the pitch shifter. Amount 0 leaves the samples untouched."""
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = sample_rate
+        self._inner = None
+        self._ahead = np.zeros(0, dtype=np.float64)
+        self._stash = np.zeros(0, dtype=np.float64)
+        self._previous = None
+        self._active = False
+        if sample_rate == SAMPLE_RATE:
+            try:
+                from livetimbre.rust_engine import RustDenoiser
+
+                self._inner = RustDenoiser()
+            except OSError:
+                self._inner = None
+
+    @property
+    def available(self) -> bool:
+        return self._inner is not None
+
+    def reset(self) -> None:
+        if self._inner is not None:
+            self._inner.reset()
+        self._ahead = np.zeros(0, dtype=np.float64)
+        self._stash = np.zeros(0, dtype=np.float64)
+        self._previous = None
+        self._active = False
+
+    def process(self, samples: np.ndarray, amount: float) -> np.ndarray:
+        incoming = np.asarray(samples, dtype=np.float64).reshape(-1)
+        amount = float(amount)
+        if self._inner is None or amount < 0.02:
+            if self._active:
+                self.reset()
+            return incoming
+        if not self._active:
+            # Two frames of silence cover RNNoise's one-frame delay and a 512-sample block.
+            self._ahead = np.zeros(self._inner.frame_size * 2, dtype=np.float64)
+            self._active = True
+        self._stash = np.concatenate((self._stash, incoming))
+        frame = self._inner.frame_size
+        while self._stash.size >= frame:
+            current = self._stash[:frame].copy()
+            self._stash = self._stash[frame:]
+            cleaned = self._inner.process(current.astype(np.float32))
+            dry = current if self._previous is None else self._previous
+            self._previous = current
+            mixed = dry * (1.0 - amount) + cleaned * amount
+            self._ahead = np.concatenate((self._ahead, mixed))
+        if self._ahead.size < incoming.size:
+            raise RuntimeError("降噪缓冲不够")
+        output = self._ahead[: incoming.size].copy()
+        self._ahead = self._ahead[incoming.size :]
+        return output
+
+
 class VoiceProcessor:
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         self.sample_rate = sample_rate
         self.vocoder, self.backend = _open_vocoder(sample_rate)
+        self.profile = PROFILE_LIVE
         self.gate = NoiseGate(sample_rate)
-        self.eq = PeakingEQ(sample_rate)
-        self.room = SmallRoom(sample_rate)
+        self.denoiser = SpeechDenoiser(sample_rate)
+        self.eq = ToneEQ(sample_rate)
+        self.room = SmallReverb(sample_rate)
+        self.compressor = Compressor(sample_rate)
         self._rate = RateQueue(sample_rate)
         self.delay_samples = self._measure_delay()
         self.dry_delay = DelayLine(self.delay_samples)
         self._pitch = 0.0
         self._formant = 1.0
+        self._low = 0.0
         self._presence = 0.0
+        self._high = 0.0
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
         self._speed = 1.0
+        self._compress = 0.0
+        self._denoise = 0.0
 
     @property
     def actual_speed(self) -> float:
@@ -297,40 +483,73 @@ class VoiceProcessor:
     def speed_delay_samples(self) -> int:
         return int(self._rate.pending.shape[0])
 
+    def set_profile(self, profile: str) -> str:
+        profile = PROFILE_SPEECH if profile == PROFILE_SPEECH else PROFILE_LIVE
+        if profile == self.profile:
+            return self.profile
+        self.profile = profile
+        setter = getattr(self.vocoder, "set_profile", None)
+        if setter is not None:
+            setter(profile)
+        else:
+            fft, hop = (SPEECH_FFT, SPEECH_HOP) if profile == PROFILE_SPEECH else (FFT_SIZE, HOP)
+            self.vocoder = PhaseVocoder(self.sample_rate, fft, hop)
+        if profile == PROFILE_SPEECH:
+            self._edge = 0.0
+        self.delay_samples = self._measure_delay()
+        self.dry_delay = DelayLine(self.delay_samples)
+        return self.profile
+
     def reset(self) -> None:
         self.vocoder.reset()
         self.gate.reset()
+        self.denoiser.reset()
         self.eq.reset()
         self.room.reset()
+        self.compressor.reset()
         self.dry_delay.reset()
         self._pitch = 0.0
         self._formant = 1.0
+        self._low = 0.0
         self._presence = 0.0
+        self._high = 0.0
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
         self._speed = 1.0
+        self._compress = 0.0
+        self._denoise = 0.0
         self._rate.reset()
 
     def process(self, samples: np.ndarray, timbre: Timbre) -> np.ndarray:
         block = np.asarray(samples, dtype=np.float64).reshape(-1)
         self._pitch = _approach(self._pitch, timbre.pitch_semitones, 0.45)
         self._formant = _approach(self._formant, timbre.formant, 0.45)
+        self._low = _approach(self._low, timbre.low_db, 0.45)
         self._presence = _approach(self._presence, timbre.presence_db, 0.45)
+        self._high = _approach(self._high, timbre.high_db, 0.45)
         self._mix = _approach(self._mix, timbre.mix, 0.45)
         self._room = _approach(self._room, timbre.room, 0.45)
-        self._edge = _approach(self._edge, timbre.edge, 0.45)
+        edge_target = 0.0 if self.profile == PROFILE_SPEECH else timbre.edge
+        denoise_target = timbre.denoise
+        if self.profile == PROFILE_SPEECH:
+            denoise_target = max(denoise_target, SPEECH_DENOISE)
+        self._edge = _approach(self._edge, edge_target, 0.45)
         self._speed = _approach(self._speed, timbre.speed, 0.45)
+        self._compress = _approach(self._compress, timbre.compress, 0.45)
+        self._denoise = _approach(self._denoise, denoise_target, 0.45)
 
         gated = self.gate.process(block, timbre.gate_db)
-        chunk = self._rate.take(gated, self._speed)
+        cleaned = self.denoiser.process(gated, self._denoise)
+        chunk = self._rate.take(cleaned, self._speed)
         wet = self.vocoder.stretch(chunk, block.shape[0], self._pitch, self._formant)
         wet = _match_length(wet, block.shape[0])
-        wet = self.eq.process(wet, self._presence)
+        wet = self.eq.process(wet, self._low, self._presence, self._high)
         wet = _cartoon_edge(wet, self._edge)
         wet = self.room.process(wet, self._room)
-        dry = self.dry_delay.process(gated)
+        dry = self.dry_delay.process(cleaned)
         mixed = dry * (1.0 - self._mix) + wet * self._mix
+        mixed = self.compressor.process(mixed, self._compress)
         peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
         if peak > 0.98:
             mixed = mixed / peak * 0.98
@@ -383,7 +602,38 @@ def _warp_envelope(envelope: np.ndarray, factor: float) -> np.ndarray:
     return np.interp(positions, np.arange(envelope.shape[0], dtype=np.float64), envelope)
 
 
+def _one_pole(samples: np.ndarray, state: float, coeff: float) -> tuple[np.ndarray, float]:
+    output = np.empty_like(samples)
+    mix = 1.0 - coeff
+    value = state
+    for index, sample in enumerate(samples):
+        value = mix * float(sample) + coeff * value
+        output[index] = value
+    return output, value
+
+
+def _shelf_coeffs(sample_rate: int, frequency: float, gain_db: float, low: bool):
+    if abs(gain_db) < 0.05:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
+    amplitude = 10.0 ** (gain_db / 40.0)
+    omega = 2.0 * np.pi * frequency / sample_rate
+    sine = np.sin(omega)
+    cosine = np.cos(omega)
+    alpha = sine / 2.0 * np.sqrt(2.0)
+    rooted = 2.0 * np.sqrt(amplitude) * alpha
+    sign = -1.0 if low else 1.0
+    b0 = amplitude * ((amplitude + 1.0) + sign * (amplitude - 1.0) * cosine + rooted)
+    b1 = sign * -2.0 * amplitude * ((amplitude - 1.0) + sign * (amplitude + 1.0) * cosine)
+    b2 = amplitude * ((amplitude + 1.0) + sign * (amplitude - 1.0) * cosine - rooted)
+    a0 = (amplitude + 1.0) - sign * (amplitude - 1.0) * cosine + rooted
+    a1 = sign * 2.0 * ((amplitude - 1.0) - sign * (amplitude + 1.0) * cosine)
+    a2 = (amplitude + 1.0) - sign * (amplitude - 1.0) * cosine - rooted
+    return b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+
+
 def _peaking_coeffs(sample_rate: int, frequency: float, gain_db: float, q: float = 0.9):
+    if abs(gain_db) < 0.05:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
     amplitude = 10.0 ** (gain_db / 40.0)
     omega = 2.0 * np.pi * frequency / sample_rate
     alpha = np.sin(omega) / (2.0 * q)

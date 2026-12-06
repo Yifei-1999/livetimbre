@@ -15,6 +15,10 @@ class PresetTests(unittest.TestCase):
                 "formantShift": 0.2,
                 "gateThresholdDb": -5,
                 "presenceDb": 30,
+                "lowDb": 40,
+                "highDb": -40,
+                "compress": 3,
+                "denoise": 4,
                 "mix": 3,
                 "reverbMix": 0.9,
                 "note": "试",
@@ -25,6 +29,10 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(timbre.formant, 0.5)
         self.assertEqual(timbre.gate_db, -15.0)
         self.assertEqual(timbre.presence_db, 12.0)
+        self.assertEqual(timbre.low_db, 12.0)
+        self.assertEqual(timbre.high_db, -12.0)
+        self.assertEqual(timbre.compress, 1.0)
+        self.assertEqual(timbre.denoise, 1.0)
         self.assertEqual(timbre.mix, 1.0)
         self.assertEqual(timbre.room, 0.45)
         self.assertEqual(timbre.speed, 1.0)

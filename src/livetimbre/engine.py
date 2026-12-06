@@ -38,6 +38,10 @@ class AudioEngine:
     def list_devices(self) -> list[dict]:
         return wasapi.list_devices()
 
+    def set_profile(self, profile: str) -> str:
+        with self._lock:
+            return self.processor.set_profile(profile)
+
     def set_timbre(self, timbre: Timbre) -> None:
         with self._lock:
             self.timbre = timbre
@@ -98,13 +102,16 @@ class AudioEngine:
                 block = self._in_q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            with self._lock:
-                timbre = self.timbre
-                output = self._output
-                monitor = self._monitor
             self.input_rms = _rms(block)
+            output = None
+            monitor = None
             try:
-                processed = self.processor.process(block, timbre)
+                # The lock covers the processor so a profile change cannot free the stretcher mid-block.
+                with self._lock:
+                    timbre = self.timbre
+                    output = self._output
+                    monitor = self._monitor
+                    processed = self.processor.process(block, timbre)
             except Exception as exc:
                 self.last_error = str(exc)
                 processed = np.zeros(self.block_size, dtype=np.float32)

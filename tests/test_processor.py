@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from livetimbre.presets import Timbre
-from livetimbre.processor import SAMPLE_RATE, PhaseVocoder, VoiceProcessor
+from livetimbre.processor import SAMPLE_RATE, Compressor, PhaseVocoder, SmallReverb, SpeechDenoiser, ToneEQ, VoiceProcessor
 
 
 def _sine(frequency: float, seconds: float = 1.0, amplitude: float = 0.4) -> np.ndarray:
@@ -102,12 +102,111 @@ class ProcessorTests(unittest.TestCase):
         self.assertGreater(processor.actual_speed, 0.79)
         self.assertLess(processor.actual_speed, 1.01)
 
+    def test_low_boost_and_high_cut_move_the_bands(self):
+        noise = np.random.default_rng(1).standard_normal(SAMPLE_RATE).astype(np.float64) * 0.2
+        eq = ToneEQ(SAMPLE_RATE)
+        shaped = eq.process(noise, 12.0, 0.0, -12.0)
+        dry_low, dry_high = _band_energy(noise, 40.0, 180.0), _band_energy(noise, 7000.0, 14000.0)
+        wet_low, wet_high = _band_energy(shaped, 40.0, 180.0), _band_energy(shaped, 7000.0, 14000.0)
+        self.assertGreater(wet_low, dry_low * 2.0)
+        self.assertLess(wet_high, dry_high * 0.5)
+
+    def test_reverb_keeps_a_tail_and_stays_dry_at_zero(self):
+        impulse = np.zeros(SAMPLE_RATE // 2, dtype=np.float64)
+        impulse[0] = 1.0
+        room = SmallReverb(SAMPLE_RATE)
+        wet = room.process(impulse, 0.4)
+        self.assertGreater(float(np.max(np.abs(wet[4000:12000]))), 0.01)
+        dry = SmallReverb(SAMPLE_RATE).process(impulse, 0.0)
+        np.testing.assert_array_equal(dry, impulse)
+
+    def test_compressor_holds_a_loud_tone_down(self):
+        compressor = Compressor(SAMPLE_RATE)
+        loud = _sine(200.0, seconds=0.6, amplitude=0.9)
+        held = compressor.process(loud, 1.0)
+        self.assertLess(float(np.max(np.abs(held[SAMPLE_RATE // 5 :]))), 0.7)
+        compressor.reset()
+        quiet = _sine(200.0, seconds=0.4, amplitude=0.02)
+        lifted = compressor.process(quiet, 1.0)
+        ratio = float(np.sqrt(np.mean(lifted**2)) / np.sqrt(np.mean(quiet**2)))
+        self.assertGreater(ratio, 1.4)
+        self.assertLess(ratio, 2.4)
+
+    def test_denoise_off_is_the_original_block(self):
+        denoiser = SpeechDenoiser(SAMPLE_RATE)
+        block = _sine(180.0, seconds=0.2, amplitude=0.3)
+        heard = denoiser.process(block, 0.0)
+        np.testing.assert_array_equal(heard, block)
+
+    def test_denoise_keeps_length_and_lowers_noise(self):
+        denoiser = SpeechDenoiser(SAMPLE_RATE)
+        if not denoiser.available:
+            self.skipTest("RNNoise is not in the built engine")
+        tone = _sine(180.0, seconds=1.0, amplitude=0.25)
+        noise = np.random.default_rng(2).standard_normal(tone.shape[0]) * 0.12
+        mixed = tone + noise
+        heard = denoiser.process(mixed, 1.0)
+        self.assertEqual(heard.shape[0], mixed.shape[0])
+        start = SAMPLE_RATE // 5
+        self.assertLess(_band_energy(heard[start:], 5000.0, 12000.0), _band_energy(mixed[start:], 5000.0, 12000.0) * 0.45)
+        lag = _best_lag(heard[start:], tone[start:], SAMPLE_RATE // 10)
+        score = _correlation(tone[start : -lag or None], heard[start + lag :])
+        self.assertGreater(score, 0.8, msg=f"correlation {score:.3f} at lag {lag}")
+
     def test_gate_drops_quiet_noise(self):
         processor = VoiceProcessor()
         noise = (0.0004 * np.random.default_rng(0).standard_normal(SAMPLE_RATE)).astype(np.float32)
         rendered = processor.process(noise, Timbre(name="门", gate_db=-50, mix=0.0))
         tail = rendered[SAMPLE_RATE // 2 :]
         self.assertLess(float(np.sqrt(np.mean(tail**2))), 0.00015)
+
+    def test_speech_profile_lengthens_the_window_and_reset_keeps_it(self):
+        live = VoiceProcessor()
+        speech = VoiceProcessor()
+        speech.set_profile("speech")
+        self.assertEqual(speech.profile, "speech")
+        self.assertGreater(speech.delay_samples, int(live.delay_samples * 1.4))
+        before = _window_frames(speech)
+        speech.reset()
+        self.assertEqual(speech.profile, "speech")
+        self.assertEqual(_window_frames(speech), before)
+        speech.set_profile("live")
+        self.assertLess(speech.delay_samples, int(before * 0.8))
+
+    def test_speech_profile_ignores_edge_and_keeps_light_denoise(self):
+        speech = VoiceProcessor()
+        speech.set_profile("speech")
+        live = VoiceProcessor()
+        block = np.zeros(512, dtype=np.float32)
+        cartoon = Timbre(name="卡通", edge=1.0, denoise=0.0, gate_db=-80)
+        for _ in range(24):
+            speech.process(block, cartoon)
+            live.process(block, cartoon)
+        self.assertLess(speech._edge, 0.05)
+        self.assertGreater(speech._denoise, 0.3)
+        self.assertGreater(live._edge, 0.9)
+        self.assertLess(live._denoise, 0.05)
+
+
+def _window_frames(processor: VoiceProcessor) -> int:
+    vocoder = processor.vocoder
+    if hasattr(vocoder, "latency"):
+        return int(vocoder.latency)
+    return int(vocoder.fft_size)
+
+
+def _best_lag(heard: np.ndarray, source: np.ndarray, limit: int) -> int:
+    scores = np.abs(np.correlate(heard[: source.shape[0]], source[: heard.shape[0]], mode="full"))
+    center = source.shape[0] - 1
+    window = scores[center : center + limit]
+    return int(np.argmax(window))
+
+
+def _band_energy(samples: np.ndarray, low_hz: float, high_hz: float) -> float:
+    spectrum = np.abs(np.fft.rfft(samples * np.hanning(samples.shape[0])))
+    freqs = np.fft.rfftfreq(samples.shape[0], 1.0 / SAMPLE_RATE)
+    region = (freqs >= low_hz) & (freqs <= high_hz)
+    return float(np.mean(spectrum[region] ** 2))
 
 
 def _autocorrelation_pitch(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> float:

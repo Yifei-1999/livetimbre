@@ -56,6 +56,19 @@
     }
     #go.live { background: var(--danger); color: #2a100c; }
     #error { min-height: 1.2em; margin: 0 14px; color: #ffd2c8; font-size: 12px; }
+    .modes {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 8px 14px 0;
+    }
+    .mode {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 12px;
+      padding: 8px;
+    }
+    .mode.active { border-color: var(--accent); color: var(--accent); }
     .presets {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -92,6 +105,10 @@
     <button id="go" type="button">开始</button>
   </header>
   <p id="error"></p>
+  <div class="modes">
+    <button id="profile-live" class="mode active" type="button">低延迟</button>
+    <button id="profile-speech" class="mode" type="button">口播</button>
+  </div>
   <div class="presets" id="presets"></div>
   <footer>
     <label><input id="monitor" type="checkbox" checked /> 耳返</label>
@@ -120,6 +137,29 @@
       }
       for (const button of document.querySelectorAll(".preset")) {
         button.classList.toggle("active", button.dataset.name === name);
+      }
+      if (levels.profile) {
+        $("profile-live").classList.toggle("active", levels.profile !== "speech");
+        $("profile-speech").classList.toggle("active", levels.profile === "speech");
+      }
+    }
+
+    async function chooseProfile(profile) {
+      try {
+        const state = await api("/api/profile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profile }),
+        });
+        $("error").textContent = "";
+        paintLevels({
+          timbre: state.timbre && state.timbre.name,
+          running: state.running,
+          monitorEnabled: state.monitorEnabled,
+          profile: state.profile,
+        });
+      } catch (error) {
+        $("error").textContent = error.message;
       }
     }
 
@@ -184,6 +224,9 @@
         $("error").textContent = error.message;
       }
     });
+
+    $("profile-live").addEventListener("click", () => chooseProfile("live"));
+    $("profile-speech").addEventListener("click", () => chooseProfile("speech"));
 
     $("monitor").addEventListener("change", async () => {
       try {

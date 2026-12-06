@@ -141,6 +141,16 @@
 
 响应体与 `GET /api/state` 相同。
 
+## POST /api/profile
+
+切换音质档。`live` 是低延迟档，分析窗大约 40 ms，夸张和降噪跟着旋钮。`speech` 是口播档，分析窗大约 80 ms，夸张不生效，降噪至少轻轻开着。选择写进 `settings.json` 的 `profile`。直播中切换会立刻换分析窗。
+
+```json
+{ "profile": "speech" }
+```
+
+响应体与 `GET /api/state` 相同，`profile` 为 `live` 或 `speech`。`GET /api/levels` 也带 `profile` 和 `latencyMs`。
+
 ## POST /api/monitor
 
 直播过程中开关耳返。`enabled` 为 false 时关掉监听那一路，推流输出保持不动。
@@ -157,7 +167,7 @@
 { "inputDevice": 0, "monitorDevice": 10000, "monitorEnabled": true }
 ```
 
-听到时返回 `heard: true`、`mouthToEarMs`、`loopMs`、`algorithmMs` 和一句 `detail`。麦克风没收回来时 `heard` 为 false。
+听到时返回 `heard: true`、`mouthToEarMs`、`loopMs`、`algorithmMs` 和一句 `detail`。能对上播放端回环时还有 `engineMs`（Windows 缓冲）和 `hardwareMs`（耳机和空气）。麦克风没收回来时 `heard` 为 false。
 
 ## POST /api/stop
 

@@ -21,11 +21,15 @@ class Timbre:
     pitch_semitones: float = 0.0
     formant: float = 1.0
     gate_db: float = -50.0
+    low_db: float = 0.0
     presence_db: float = 0.0
+    high_db: float = 0.0
     mix: float = 1.0
     room: float = 0.0
     edge: float = 0.0
     speed: float = 1.0
+    compress: float = 0.0
+    denoise: float = 0.0
     note: str = ""
 
     def clamp(self) -> Timbre:
@@ -35,11 +39,15 @@ class Timbre:
             pitch_semitones=_clamp(self.pitch_semitones, -16.0, 16.0),
             formant=_clamp(self.formant, 0.5, 2.0),
             gate_db=_clamp(self.gate_db, -80.0, -15.0),
+            low_db=_clamp(self.low_db, -12.0, 12.0),
             presence_db=_clamp(self.presence_db, -12.0, 12.0),
+            high_db=_clamp(self.high_db, -12.0, 12.0),
             mix=_clamp(self.mix, 0.0, 1.0),
             room=_clamp(self.room, 0.0, 0.45),
             edge=_clamp(self.edge, 0.0, 1.0),
             speed=_clamp(self.speed, 0.8, 1.25),
+            compress=_clamp(self.compress, 0.0, 1.0),
+            denoise=_clamp(self.denoise, 0.0, 1.0),
             note=str(self.note)[:200],
         )
 
@@ -49,11 +57,15 @@ class Timbre:
             "pitchSemitones": self.pitch_semitones,
             "formant": self.formant,
             "gateThresholdDb": self.gate_db,
+            "lowDb": self.low_db,
             "presenceDb": self.presence_db,
+            "highDb": self.high_db,
             "mix": self.mix,
             "room": self.room,
             "edge": self.edge,
             "speed": self.speed,
+            "compress": self.compress,
+            "denoise": self.denoise,
             "note": self.note,
         }
 
@@ -70,11 +82,15 @@ class Timbre:
             pitch_semitones=float(data.get("pitchSemitones", 0.0)),
             formant=float(formant),
             gate_db=float(data.get("gateThresholdDb", -50.0)),
+            low_db=float(data.get("lowDb", 0.0)),
             presence_db=float(data.get("presenceDb", 0.0)),
+            high_db=float(data.get("highDb", 0.0)),
             mix=float(data.get("mix", 1.0)),
             room=float(data.get("room", data.get("reverbMix", 0.0))),
             edge=float(data.get("edge", 0.0)),
             speed=float(data.get("speed", 1.0)),
+            compress=float(data.get("compress", 0.0)),
+            denoise=float(data.get("denoise", 0.0)),
             note=str(data.get("note", "")),
         ).clamp()
 

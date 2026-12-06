@@ -104,6 +104,15 @@
       font-size: 11px;
     }
     .controls { padding: 18px 18px 8px; }
+    .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 8px; }
+    .mode {
+      background: transparent;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 9px 12px;
+    }
+    .mode.active { border-color: var(--accent); color: var(--accent); }
+    .mode:disabled { opacity: 0.55; }
     .slider { margin: 0 0 16px; }
     .slider header, .row {
       display: flex;
@@ -202,6 +211,11 @@
     </aside>
     <section>
       <div class="controls">
+        <div class="modes" role="group" aria-label="音质档">
+          <button id="profile-live" class="mode active" type="button">低延迟</button>
+          <button id="profile-speech" class="mode" type="button">口播</button>
+        </div>
+        <p class="hint" id="profile-hint">低延迟档用大约 40 ms 的分析窗。夸张和降噪跟着旋钮。</p>
         <div class="slider">
           <header><label for="pitch">音高</label><output id="pitch-out">0.0 半音</output></header>
           <input id="pitch" type="range" min="-16" max="16" step="0.1" value="0" />
@@ -220,16 +234,32 @@
         <div class="slider">
           <header><label for="edge">夸张</label><output id="edge-out">0%</output></header>
           <input id="edge" type="range" min="0" max="1" step="0.01" value="0" />
-          <p class="hint">可爱略加一点，卡通可以加多。女声和男声保持很低，否则会发劈。</p>
+          <p class="hint" id="edge-hint">可爱略加一点，卡通可以加多。女声和男声保持很低，否则会发劈。</p>
+        </div>
+        <div class="slider">
+          <header><label for="low">低频</label><output id="low-out">0.0 dB</output></header>
+          <input id="low" type="range" min="-12" max="12" step="0.1" value="0" />
+          <p class="hint">口播可以略抬一点，听起来更厚。轰麦就往左收。</p>
         </div>
         <div class="slider">
           <header><label for="presence">清晰度</label><output id="presence-out">0.0 dB</output></header>
           <input id="presence" type="range" min="-12" max="12" step="0.1" value="0" />
+          <p class="hint">3 kHz 附近。往右更靠前，往左更闷。</p>
+        </div>
+        <div class="slider">
+          <header><label for="high">高频</label><output id="high-out">0.0 dB</output></header>
+          <input id="high" type="range" min="-12" max="12" step="0.1" value="0" />
+          <p class="hint">齿音重就往左收。</p>
         </div>
         <div class="slider">
           <header><label for="gate">噪声门</label><output id="gate-out">-52 dB</output></header>
           <input id="gate" type="range" min="-80" max="-15" step="1" value="-52" />
           <p class="hint">低于这个音量就收掉。环境吵就往右收紧。</p>
+        </div>
+        <div class="slider">
+          <header><label for="denoise">降噪</label><output id="denoise-out">0%</output></header>
+          <input id="denoise" type="range" min="0" max="1" step="0.01" value="0" />
+          <p class="hint" id="denoise-hint">放在变调前面，把环境声和人声分开。0 是关掉。</p>
         </div>
         <div class="slider">
           <header><label for="mix">湿声</label><output id="mix-out">100%</output></header>
@@ -238,6 +268,12 @@
         <div class="slider">
           <header><label for="room">房间</label><output id="room-out">0%</output></header>
           <input id="room" type="range" min="0" max="0.45" step="0.01" value="0" />
+          <p class="hint">一小段混响。0 是干声。</p>
+        </div>
+        <div class="slider">
+          <header><label for="compress">压缩</label><output id="compress-out">0%</output></header>
+          <input id="compress" type="range" min="0" max="1" step="0.01" value="0" />
+          <p class="hint">把忽大忽小的音量拉齐。0 是关掉。</p>
         </div>
         <label for="note">备注</label>
         <textarea id="note" placeholder="这个音色适合什么场景"></textarea>
@@ -281,6 +317,8 @@
     let presets = [];
     let activeName = "原声";
     let running = false;
+    let lastIo = "—";
+    let lastBuffer = "—";
 
     async function api(path, options) {
       const response = await fetch(path, options);
@@ -300,12 +338,16 @@
         name: $("timbre-name").value.trim() || "未命名",
         pitchSemitones: Number($("pitch").value),
         formant: Number($("formant").value),
+        lowDb: Number($("low").value),
         presenceDb: Number($("presence").value),
+        highDb: Number($("high").value),
         gateThresholdDb: Number($("gate").value),
         mix: Number($("mix").value),
         room: Number($("room").value),
         edge: Number($("edge").value),
         speed: Number($("speed").value),
+        compress: Number($("compress").value),
+        denoise: Number($("denoise").value),
         note: $("note").value,
       };
     }
@@ -321,12 +363,20 @@
       $("pitch-out").textContent = `${pitch > 0 ? "+" : ""}${pitch.toFixed(1)} 半音`;
       $("formant-out").textContent = semitoneText(Number($("formant").value));
       const presence = Number($("presence").value);
+      const low = Number($("low").value);
+      const high = Number($("high").value);
+      $("low-out").textContent = `${low > 0 ? "+" : ""}${low.toFixed(1)} dB`;
       $("presence-out").textContent = `${presence > 0 ? "+" : ""}${presence.toFixed(1)} dB`;
+      $("high-out").textContent = `${high > 0 ? "+" : ""}${high.toFixed(1)} dB`;
       $("gate-out").textContent = `${Number($("gate").value)} dB`;
       $("mix-out").textContent = `${Math.round(Number($("mix").value) * 100)}%`;
       $("room-out").textContent = `${Math.round(Number($("room").value) * 100)}%`;
-      $("edge-out").textContent = `${Math.round(Number($("edge").value) * 100)}%`;
+      $("edge-out").textContent = $("edge").disabled
+        ? "口播关闭"
+        : `${Math.round(Number($("edge").value) * 100)}%`;
       $("speed-out").textContent = `${Number($("speed").value).toFixed(2)}×`;
+      $("compress-out").textContent = `${Math.round(Number($("compress").value) * 100)}%`;
+      $("denoise-out").textContent = `${Math.round(Number($("denoise").value) * 100)}%`;
     }
 
     function applyTimbre(timbre, source) {
@@ -334,12 +384,16 @@
       $("timbre-name").value = timbre.name;
       $("pitch").value = timbre.pitchSemitones;
       $("formant").value = timbre.formant;
+      $("low").value = timbre.lowDb || 0;
       $("presence").value = timbre.presenceDb;
+      $("high").value = timbre.highDb || 0;
       $("gate").value = timbre.gateThresholdDb;
       $("mix").value = timbre.mix;
       $("room").value = timbre.room;
       $("edge").value = timbre.edge || 0;
       $("speed").value = timbre.speed || 1;
+      $("compress").value = timbre.compress || 0;
+      $("denoise").value = timbre.denoise || 0;
       $("note").value = timbre.note || "";
       paintOutputs();
       for (const button of document.querySelectorAll(".preset")) {
@@ -450,6 +504,8 @@
           $("monitor-enabled").checked = levels.monitorEnabled;
           $("monitor-device").disabled = !levels.monitorEnabled;
         }
+        if (levels.profile) paintProfile(levels.profile);
+        if (typeof levels.latencyMs === "number") paintLatency(levels.latencyMs);
       } catch (error) {
         showError(error.message);
       }
@@ -475,15 +531,58 @@
       $("monitor-enabled").checked = state.monitorEnabled !== false;
       $("monitor-device").disabled = !$("monitor-enabled").checked;
       renderModels(state.voice || { mode: "parametric", model: null });
-      const io = state.ioLatencyMs == null ? "—" : state.ioLatencyMs;
-      $("latency").innerHTML = `算法延迟 <strong>${state.latencyMs} ms</strong><br>声卡 ${io} ms · 缓冲 ${state.bufferMs} ms`;
+      lastIo = state.ioLatencyMs == null ? "—" : state.ioLatencyMs;
+      lastBuffer = state.bufferMs;
+      paintProfile(state.profile || "live");
+      paintLatency(state.latencyMs);
       if (state.error) showError(state.error);
       await refreshLevels();
     }
 
-    for (const id of ["pitch", "formant", "speed", "edge", "presence", "gate", "mix", "room", "note", "timbre-name"]) {
+    for (const id of ["pitch", "formant", "speed", "edge", "low", "presence", "high", "gate", "denoise", "mix", "room", "compress", "note", "timbre-name"]) {
       $(id).addEventListener("input", scheduleAudition);
     }
+
+    function paintLatency(latencyMs) {
+      $("latency").innerHTML = `算法延迟 <strong>${latencyMs} ms</strong><br>声卡 ${lastIo} ms · 缓冲 ${lastBuffer} ms`;
+    }
+
+    function paintProfile(profile) {
+      const speech = profile === "speech";
+      $("profile-live").classList.toggle("active", !speech);
+      $("profile-speech").classList.toggle("active", speech);
+      $("edge").disabled = speech;
+      $("profile-hint").textContent = speech
+        ? "口播档用大约 80 ms 的分析窗，关掉夸张，并轻轻降噪。"
+        : "低延迟档用大约 40 ms 的分析窗。夸张和降噪跟着旋钮。";
+      $("edge-hint").textContent = speech
+        ? "口播档关掉夸张，避免口播发劈。切回低延迟档才会跟着这个旋钮。"
+        : "可爱略加一点，卡通可以加多。女声和男声保持很低，否则会发劈。";
+      $("denoise-hint").textContent = speech
+        ? "口播档至少轻轻降噪。再往右会更干净。0 在低延迟档才是关掉。"
+        : "放在变调前面，把环境声和人声分开。0 是关掉。";
+      paintOutputs();
+    }
+
+    async function chooseProfile(profile) {
+      try {
+        const state = await api("/api/profile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profile }),
+        });
+        showError("");
+        lastIo = state.ioLatencyMs == null ? lastIo : state.ioLatencyMs;
+        lastBuffer = state.bufferMs == null ? lastBuffer : state.bufferMs;
+        paintProfile(state.profile || profile);
+        paintLatency(state.latencyMs);
+      } catch (error) {
+        showError(error.message);
+      }
+    }
+
+    $("profile-live").addEventListener("click", () => chooseProfile("live"));
+    $("profile-speech").addEventListener("click", () => chooseProfile("speech"));
 
     $("monitor-enabled").addEventListener("change", async () => {
       $("monitor-device").disabled = !$("monitor-enabled").checked;

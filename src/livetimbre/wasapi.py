@@ -11,6 +11,7 @@ import numpy as np
 _OUTPUT_ID_BASE = 10000
 _WAVE_FORMAT_IEEE_FLOAT = 3
 _AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000
+_AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
 _AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 _AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000
 _AUDCLNT_BUFFERFLAGS_SILENT = 0x2
@@ -60,6 +61,15 @@ class PROPERTYKEY(ctypes.Structure):
     _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
 
 
+class AudioClientProperties(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("bIsOffload", wintypes.BOOL),
+        ("eCategory", ctypes.c_int),
+        ("Options", wintypes.UINT),
+    ]
+
+
 class PROPVARIANT(ctypes.Structure):
     _fields_ = [
         ("vt", wintypes.USHORT),
@@ -74,6 +84,7 @@ class PROPVARIANT(ctypes.Structure):
 _CLSID_ENUMERATOR = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
 _IID_ENUMERATOR = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
 _IID_AUDIO_CLIENT = GUID("{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}")
+_IID_AUDIO_CLIENT3 = GUID("{7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}")
 _IID_CAPTURE = GUID("{C8ADBD64-E71E-48a0-A4DE-185C395CD317}")
 _IID_RENDER = GUID("{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}")
 _NAME_KEY = PROPERTYKEY(GUID("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14)
@@ -123,7 +134,10 @@ def estimated_io_ms() -> float:
 
 
 class WasapiInput:
-    def __init__(self, device: int | None, sample_rate: int, block_size: int, target):
+    def __init__(self, device: int | None, sample_rate: int, block_size: int, target, loopback: bool = False):
+        self.loopback = loopback
+        if loopback and device is not None and device >= _OUTPUT_ID_BASE:
+            device = device - _OUTPUT_ID_BASE
         self.device = device
         self.sample_rate = sample_rate
         self.block_size = block_size
@@ -132,16 +146,16 @@ class WasapiInput:
         self._alive = False
         self._thread: threading.Thread | None = None
         self._wake = threading.Event()
+        self.open_error = ""
 
     def start(self) -> None:
         self._alive = True
         self._thread = threading.Thread(target=self._run, name="livetimbre-wasapi-in", daemon=True)
         self._thread.start()
-        if not self._wake.wait(1.0):
+        if not self._wake.wait(1.0) or not self._alive:
+            detail = self.open_error or "WASAPI 麦克风没有打开"
             self.stop()
-            raise OSError("WASAPI 麦克风没有打开")
-        if not self._alive:
-            raise OSError("WASAPI 麦克风没有打开")
+            raise OSError(detail)
 
     def stop(self) -> None:
         self._alive = False
@@ -156,10 +170,12 @@ class WasapiInput:
         event = None
         try:
             _com_init()
+            flow = _E_RENDER if self.loopback else _E_CAPTURE
             client, service, event, channels, self.latency_ms = _open_stream(
-                _endpoint_id(_capture_ids, self.device, _E_CAPTURE),
+                _endpoint_id(_render_ids if self.loopback else _capture_ids, self.device, flow),
                 capture=True,
                 sample_rate=self.sample_rate,
+                loopback=self.loopback,
             )
             pending = np.zeros(0, dtype=np.float32)
             self._wake.set()
@@ -168,7 +184,8 @@ class WasapiInput:
                 if waited not in (_WAIT_OBJECT_0, _WAIT_TIMEOUT):
                     break
                 pending = _drain_capture(service, channels, pending, self.block_size, self.target, self._alive)
-        except Exception:
+        except Exception as exc:
+            self.open_error = str(exc)
             self._alive = False
             self._wake.set()
         finally:
@@ -338,20 +355,34 @@ def _endpoint_id(cache: list[str], device: int | None, flow: int) -> str | None:
     return cache[device]
 
 
-def _open_stream(endpoint_id: str | None, capture: bool, sample_rate: int):
-    device = _endpoint_device(endpoint_id, _E_CAPTURE if capture else _E_RENDER)
-    client = _activate(device, _IID_AUDIO_CLIENT)
+def _open_stream(endpoint_id: str | None, capture: bool, sample_rate: int, loopback: bool = False):
+    device = _endpoint_device(endpoint_id, _E_RENDER if loopback or not capture else _E_CAPTURE)
+    client, newer = _activate_audio(device)
     _release(device)
-    layout = _float_format(sample_rate, 1 if capture else 2)
+    if newer and not loopback:
+        _prefer_voice(client)
     event = _KERNEL32.CreateEventW(None, False, False, None)
+    mix = _mix_format(client)
     try:
-        duration = _initialize(client, layout, event)
+        if loopback and mix is not None:
+            _initialize_loopback(client, mix, event)
+        elif mix is not None and newer:
+            try:
+                _initialize_low_latency(client, mix, event)
+            except OSError:
+                _initialize(client, _float_format(sample_rate, 1 if capture else 2), event)
+        else:
+            _initialize(client, _float_format(sample_rate, 1 if capture else 2), event)
     except OSError:
         _KERNEL32.CloseHandle(event)
         _release(client)
         raise
+    finally:
+        if mix is not None:
+            _OLE32.CoTaskMemFree(mix)
+    channels = _stream_channels(client)
     service = ctypes.c_void_p()
-    iid = _IID_CAPTURE if capture else _IID_RENDER
+    iid = _IID_CAPTURE if capture or loopback else _IID_RENDER
     _check(
         _call(client, 14, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
             client, ctypes.byref(iid), ctypes.byref(service)
@@ -365,7 +396,97 @@ def _open_stream(endpoint_id: str | None, capture: bool, sample_rate: int):
     _call(client, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_longlong))(client, ctypes.byref(stream))
     buffer_ms = int(frames.value) / float(sample_rate) * 1000.0
     latency_ms = max(int(stream.value), 0) / 10_000.0 + buffer_ms
-    return client, service, event, layout.nChannels, latency_ms if duration else latency_ms
+    return client, service, event, channels, latency_ms
+
+
+def _activate_audio(device):
+    try:
+        return _activate(device, _IID_AUDIO_CLIENT3), True
+    except OSError:
+        return _activate(device, _IID_AUDIO_CLIENT), False
+
+
+def _prefer_voice(client) -> None:
+    properties = AudioClientProperties()
+    properties.cbSize = ctypes.sizeof(properties)
+    properties.eCategory = 3
+    _call(
+        client,
+        16,
+        ctypes.c_long,
+        ctypes.POINTER(AudioClientProperties),
+    )(client, ctypes.byref(properties))
+
+
+def _mix_format(client):
+    mix = ctypes.c_void_p()
+    if _call(client, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(client, ctypes.byref(mix)) or not mix:
+        return None
+    return mix
+
+
+def _stream_channels(client) -> int:
+    mix = _mix_format(client)
+    if mix is None:
+        return 2
+    try:
+        return int(ctypes.cast(mix, ctypes.POINTER(WAVEFORMATEX)).contents.nChannels) or 2
+    finally:
+        _OLE32.CoTaskMemFree(mix)
+
+
+def _initialize_loopback(client, mix, event) -> None:
+    flags = _AUDCLNT_STREAMFLAGS_EVENTCALLBACK | _AUDCLNT_STREAMFLAGS_LOOPBACK
+    raw = _call(
+        client,
+        3,
+        ctypes.c_long,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_longlong,
+        ctypes.c_longlong,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )(client, 0, flags, 0, 0, mix, None) & 0xFFFFFFFF
+    if raw:
+        raise OSError(f"回环初始化失败 ({raw:#010x})")
+    _check(_call(client, 13, ctypes.c_long, wintypes.HANDLE)(client, event), "设置 WASAPI 事件")
+
+
+def _initialize_low_latency(client, mix, event) -> None:
+    default = wintypes.UINT()
+    fundamental = wintypes.UINT()
+    minimum = wintypes.UINT()
+    maximum = wintypes.UINT()
+    code = _call(
+        client,
+        18,
+        ctypes.c_long,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+    )(client, mix, ctypes.byref(default), ctypes.byref(fundamental), ctypes.byref(minimum), ctypes.byref(maximum))
+    if code:
+        raise OSError(f"读取引擎周期失败 ({code & 0xFFFFFFFF:#010x})")
+    period = max(int(minimum.value), int(fundamental.value), 1)
+    step = max(int(fundamental.value), 1)
+    if period % step:
+        period += step - (period % step)
+    flags = _AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+    raw = _call(
+        client,
+        20,
+        ctypes.c_long,
+        wintypes.DWORD,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )(client, flags, period, mix, None) & 0xFFFFFFFF
+    if raw:
+        raise OSError(f"短周期初始化失败 ({raw:#010x})")
+    _check(_call(client, 13, ctypes.c_long, wintypes.HANDLE)(client, event), "设置 WASAPI 事件")
 
 
 def _initialize(client, layout: WAVEFORMATEX, event) -> int:

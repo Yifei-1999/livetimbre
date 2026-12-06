@@ -1,5 +1,6 @@
 //! Pitch and formant using Signalsmith Stretch (MIT).
-//! The Python app loads the cdylib and keeps noise gate, EQ, and the cartoon edge.
+//! Noise suppression uses RNNoise 0.1.1 (BSD), compiled into the same library.
+//! The Python app loads the cdylib and keeps the noise gate, EQ, and the cartoon edge.
 
 use std::ffi::c_float;
 
@@ -43,13 +44,22 @@ struct Stretch {
 }
 
 impl Stretch {
-    fn low_latency(sample_rate: u32) -> Self {
-        // About 40 ms of analysis, instead of the library's 120 ms default window.
-        let block = ((sample_rate as f32) * 0.04).round() as usize;
-        let interval = ((sample_rate as f32) * 0.01).round() as usize;
+    fn new(sample_rate: u32, block_seconds: f32, interval_seconds: f32) -> Self {
+        let block = ((sample_rate as f32) * block_seconds).round() as usize;
+        let interval = ((sample_rate as f32) * interval_seconds).round() as usize;
         let inner = unsafe { stretch::signalsmith_stretch_create(1, block.max(256), interval.max(64)) };
         assert!(!inner.is_null(), "Signalsmith Stretch did not start");
         Self { inner }
+    }
+
+    fn low_latency(sample_rate: u32) -> Self {
+        // About 40 ms of analysis, instead of the library's 120 ms default window.
+        Self::new(sample_rate, 0.04, 0.01)
+    }
+
+    fn speech(sample_rate: u32) -> Self {
+        // A little longer than the live window, still short of the 120 ms default.
+        Self::new(sample_rate, 0.08, 0.02)
     }
 
     fn input_latency(&self) -> usize {
@@ -102,6 +112,7 @@ pub struct Voice {
     stretch: Stretch,
     semitones: f32,
     formant: f32,
+    speech: bool,
 }
 
 impl Voice {
@@ -111,13 +122,34 @@ impl Voice {
             stretch: Stretch::low_latency(sample_rate),
             semitones: f32::NAN,
             formant: f32::NAN,
+            speech: false,
         };
         voice.apply(0.0, 1.0);
         voice
     }
 
+    /// `speech` uses the longer analysis window. Live stays on the 40 ms window.
+    pub fn set_profile(&mut self, speech: bool) {
+        if speech == self.speech {
+            return;
+        }
+        self.speech = speech;
+        self.stretch = if speech {
+            Stretch::speech(self.sample_rate)
+        } else {
+            Stretch::low_latency(self.sample_rate)
+        };
+        self.semitones = f32::NAN;
+        self.formant = f32::NAN;
+        self.apply(0.0, 1.0);
+    }
+
     pub fn reset(&mut self) {
+        let speech = self.speech;
         *self = Self::new(self.sample_rate);
+        if speech {
+            self.set_profile(true);
+        }
     }
 
     pub fn latency_frames(&self) -> usize {
@@ -173,6 +205,13 @@ pub unsafe extern "C" fn lt_reset(voice: *mut Voice) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lt_set_profile(voice: *mut Voice, speech: u32) {
+    if let Some(voice) = voice.as_mut() {
+        voice.set_profile(speech != 0);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lt_latency(voice: *const Voice) -> u32 {
     voice
         .as_ref()
@@ -211,6 +250,94 @@ pub unsafe extern "C" fn lt_process_stretch(
     let input = std::slice::from_raw_parts(input, input_frames);
     let output = std::slice::from_raw_parts_mut(output, output_frames);
     voice.process_stretch(input, output, semitones, formant);
+}
+
+mod rnnoise {
+    #[repr(C)]
+    pub struct DenoiseState {
+        _private: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        pub fn rnnoise_create(model: *mut u8) -> *mut DenoiseState;
+        pub fn rnnoise_destroy(state: *mut DenoiseState);
+        pub fn rnnoise_process_frame(state: *mut DenoiseState, output: *mut f32, input: *const f32) -> f32;
+        pub fn rnnoise_get_frame_size() -> i32;
+    }
+}
+
+pub struct Denoiser {
+    inner: *mut rnnoise::DenoiseState,
+}
+
+impl Denoiser {
+    pub fn new() -> Self {
+        let inner = unsafe { rnnoise::rnnoise_create(std::ptr::null_mut()) };
+        assert!(!inner.is_null(), "RNNoise did not start");
+        Self { inner }
+    }
+
+    pub fn frame_size() -> usize {
+        unsafe { rnnoise::rnnoise_get_frame_size() as usize }
+    }
+
+    /// One frame. Samples are in -1..1. The result lines up with the previous frame.
+    pub fn process_frame(&mut self, input: &[f32], output: &mut [f32]) {
+        let frame = Self::frame_size();
+        assert!(frame <= 480 && input.len() >= frame && output.len() >= frame);
+        let mut scaled = [0.0f32; 480];
+        let mut raw = [0.0f32; 480];
+        for index in 0..frame {
+            scaled[index] = input[index] * 32768.0;
+        }
+        unsafe {
+            rnnoise::rnnoise_process_frame(self.inner, raw.as_mut_ptr(), scaled.as_ptr());
+        }
+        for index in 0..frame {
+            output[index] = raw[index] / 32768.0;
+        }
+    }
+}
+
+impl Drop for Denoiser {
+    fn drop(&mut self) {
+        unsafe { rnnoise::rnnoise_destroy(self.inner) }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lt_denoise_create() -> *mut Denoiser {
+    Box::into_raw(Box::new(Denoiser::new()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_denoise_destroy(denoiser: *mut Denoiser) {
+    if !denoiser.is_null() {
+        drop(Box::from_raw(denoiser));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lt_denoise_frame_size() -> u32 {
+    Denoiser::frame_size() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_denoise_process(
+    denoiser: *mut Denoiser,
+    input: *const c_float,
+    output: *mut c_float,
+    frames: usize,
+) {
+    let Some(denoiser) = denoiser.as_mut() else {
+        return;
+    };
+    if input.is_null() || output.is_null() || frames < Denoiser::frame_size() {
+        return;
+    }
+    let input = std::slice::from_raw_parts(input, frames);
+    let output = std::slice::from_raw_parts_mut(output, frames);
+    denoiser.process_frame(input, output);
 }
 
 #[cfg(test)]
@@ -256,6 +383,19 @@ mod tests {
         let voice = Voice::new(48_000);
         let frames = voice.latency_frames();
         assert!(frames < 4_800, "algorithm latency is {frames} frames");
+    }
+
+    #[test]
+    fn speech_window_is_longer_and_reset_keeps_it() {
+        let live = Voice::new(48_000);
+        let mut speech = Voice::new(48_000);
+        speech.set_profile(true);
+        assert!(speech.latency_frames() > live.latency_frames());
+        let frames = speech.latency_frames();
+        speech.reset();
+        assert_eq!(speech.latency_frames(), frames);
+        speech.set_profile(false);
+        assert_eq!(speech.latency_frames(), live.latency_frames());
     }
 
     #[test]
@@ -305,5 +445,37 @@ mod tests {
         let kept = tone_energy(heard, 180.0, sample_rate);
         let moved = tone_energy(heard, 360.0, sample_rate);
         assert!(kept > moved, "identity moved the sine, kept={kept:.3} moved={moved:.3}");
+    }
+
+    #[test]
+    fn denoise_turns_noise_down_and_keeps_the_tone() {
+        let mut denoiser = super::Denoiser::new();
+        let frame = super::Denoiser::frame_size();
+        let mut state = 0u64;
+        let mut input = Vec::new();
+        for index in 0..(frame * 80) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((state >> 33) as i32 as f32) / 2147483648.0;
+            let tone = (2.0 * std::f32::consts::PI * 180.0 * index as f32 / 48_000.0).sin() * 0.25;
+            input.push(tone + noise * 0.2);
+        }
+        let mut output = vec![0.0f32; input.len()];
+        for (chunk_in, chunk_out) in input.chunks_exact(frame).zip(output.chunks_exact_mut(frame)) {
+            denoiser.process_frame(chunk_in, chunk_out);
+        }
+        let skip = frame * 4;
+        let noisy = roughness(&input[skip..]);
+        let cleaned = roughness(&output[skip..]);
+        let kept = tone_energy(&output[skip..], 180.0, 48_000.0);
+        let moved = tone_energy(&output[skip..], 360.0, 48_000.0);
+        assert!(cleaned < noisy * 0.55, "noise stayed, cleaned={cleaned:.3} noisy={noisy:.3}");
+        assert!(kept > moved, "the tone moved, kept={kept:.3} moved={moved:.3}");
+    }
+
+    fn roughness(samples: &[f32]) -> f32 {
+        samples.windows(2).map(|pair| {
+            let delta = pair[1] - pair[0];
+            delta * delta
+        }).sum()
     }
 }

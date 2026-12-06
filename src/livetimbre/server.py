@@ -32,6 +32,9 @@ class AppServer:
         self.voice_mode = _voice_mode(self.settings.get("voiceMode"))
         self.model_name = self.settings.get("model") if isinstance(self.settings.get("model"), str) else ""
         self.monitor_enabled = self.settings.get("monitorEnabled") is not False
+        self.profile = _profile(self.settings.get("profile"))
+        if self.profile != "live":
+            self.engine.set_profile(self.profile)
         self.hotkeys = PresetHotkeys(self._select_preset_index)
         self._restore_last_timbre()
         handler = self._handler_class()
@@ -53,6 +56,13 @@ class AppServer:
             raise ValueError("没有这个音色") from exc
         self.engine.set_timbre(timbre)
         self.settings["lastPreset"] = timbre.name
+        save_settings(self.settings)
+        return self.state()
+
+    def set_profile(self, profile: str) -> dict:
+        self.profile = _profile(profile)
+        self.engine.set_profile(self.profile)
+        self.settings["profile"] = self.profile
         save_settings(self.settings)
         return self.state()
 
@@ -160,6 +170,8 @@ class AppServer:
                             "running": app.engine.running,
                             "timbre": app.engine.current_timbre().name,
                             "monitorEnabled": app.monitor_enabled,
+                            "profile": app.profile,
+                            "latencyMs": round(app.engine.processor.delay_samples / SAMPLE_RATE * 1000.0, 1),
                             "actualSpeed": round(app.engine.processor.actual_speed, 2),
                             "speedDelayMs": round(app.engine.processor.speed_delay_samples / SAMPLE_RATE * 1000.0, 1),
                         },
@@ -189,6 +201,9 @@ class AppServer:
                     return
                 if parsed.path == "/api/monitor":
                     self._json(200, app.set_monitor_enabled(bool(payload.get("enabled", True))))
+                    return
+                if parsed.path == "/api/profile":
+                    self._json(200, app.set_profile(str(payload.get("profile", ""))))
                     return
                 if parsed.path == "/api/measure":
                     self._json(200, app.measure_from(payload))
@@ -347,8 +362,15 @@ class AppServer:
             "route": self._route(),
             "voice": self.voice_state(),
             "monitorEnabled": self.monitor_enabled,
+            "profile": self.profile,
             "hotkeys": self.hotkeys.registered,
         }
+
+
+def _profile(value) -> str:
+    if value == "speech":
+        return "speech"
+    return "live"
 
 
 def _voice_mode(value) -> str:
