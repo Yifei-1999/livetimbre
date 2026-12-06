@@ -250,8 +250,10 @@
         <select id="input-device"></select>
         <label for="output-device">输出到虚拟麦</label>
         <select id="output-device"></select>
-        <label for="monitor-device">耳机监听</label>
+        <label for="monitor-enabled"><input id="monitor-enabled" type="checkbox" checked /> 耳返</label>
         <select id="monitor-device"></select>
+        <p class="hint">耳返默认开着。关掉后只把声音送去推流麦。Ctrl+Alt+1 到 9 在别的软件前面也能切音色。</p>
+        <p class="hint">部分竞技游戏和直播平台限制变声。开播前先看那一边的规则，避免账号受影响。</p>
         <div class="meter"><div class="meter-label">输入 <b id="in-db">—</b></div><div class="meter-bar"><i id="in-meter"></i></div></div>
         <div class="meter"><div class="meter-label">输出 <b id="out-db">—</b></div><div class="meter-bar"><i id="out-meter"></i></div></div>
         <label class="file">
@@ -450,8 +452,11 @@
         "monitor-device": state.monitorDevice ?? route.monitorDevice,
       });
       $("route").textContent = route.message || "";
+      $("monitor-enabled").checked = state.monitorEnabled !== false;
+      $("monitor-device").disabled = !$("monitor-enabled").checked;
       renderModels(state.voice || { mode: "parametric", model: null });
-      $("latency").innerHTML = `算法延迟 <strong>${state.latencyMs} ms</strong><br>缓冲 ${state.bufferMs} ms`;
+      const io = state.ioLatencyMs == null ? "—" : state.ioLatencyMs;
+      $("latency").innerHTML = `算法延迟 <strong>${state.latencyMs} ms</strong><br>声卡 ${io} ms · 缓冲 ${state.bufferMs} ms`;
       if (state.error) showError(state.error);
       await refreshLevels();
     }
@@ -459,6 +464,10 @@
     for (const id of ["pitch", "formant", "edge", "presence", "gate", "mix", "room", "note", "timbre-name"]) {
       $(id).addEventListener("input", scheduleAudition);
     }
+
+    $("monitor-enabled").addEventListener("change", () => {
+      $("monitor-device").disabled = !$("monitor-enabled").checked;
+    });
 
     $("go").addEventListener("click", async () => {
       try {
@@ -472,6 +481,7 @@
               inputDevice: deviceValue("input-device"),
               outputDevice: deviceValue("output-device"),
               monitorDevice: deviceValue("monitor-device"),
+              monitorEnabled: $("monitor-enabled").checked,
             }),
           });
         }

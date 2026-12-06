@@ -7,16 +7,19 @@ records the matching capture end. A physical microphone stays the input.
 from __future__ import annotations
 
 
-def plan_route(devices: list[dict], chosen: dict | None = None) -> dict:
+def plan_route(devices: list[dict], chosen: dict | None = None, *, monitor_enabled: bool = True) -> dict:
     chosen = chosen or {}
     playback = _stream_playback(devices)
     capture = _stream_capture(devices)
     output_id, ready, message = _output(devices, chosen.get("outputDevice"), playback, capture)
+    monitor = None
+    if monitor_enabled:
+        monitor = _chosen_or(devices, chosen.get("monitorDevice"), "outputs", _monitor(devices, playback))
     return {
         "ready": ready,
         "outputDevice": output_id,
         "inputDevice": _chosen_or(devices, chosen.get("inputDevice"), "inputs", _physical_input(devices)),
-        "monitorDevice": _chosen_or(devices, chosen.get("monitorDevice"), "outputs", _monitor(devices, playback)),
+        "monitorDevice": monitor,
         "playbackName": playback["name"] if playback else "",
         "captureName": capture["name"] if capture else "",
         "message": message,

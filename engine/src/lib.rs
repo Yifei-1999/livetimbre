@@ -10,9 +10,10 @@ mod stretch {
     }
 
     unsafe extern "C" {
-        pub fn signalsmith_stretch_create_preset_default(
+        pub fn signalsmith_stretch_create(
             channel_count: i32,
-            sample_rate: f32,
+            block_length: usize,
+            interval: usize,
         ) -> *mut Handle;
         pub fn signalsmith_stretch_destroy(handle: *mut Handle);
         pub fn signalsmith_stretch_input_latency(handle: *mut Handle) -> usize;
@@ -42,8 +43,11 @@ struct Stretch {
 }
 
 impl Stretch {
-    fn preset_default(sample_rate: u32) -> Self {
-        let inner = unsafe { stretch::signalsmith_stretch_create_preset_default(1, sample_rate as f32) };
+    fn low_latency(sample_rate: u32) -> Self {
+        // About 40 ms of analysis, instead of the library's 120 ms default window.
+        let block = ((sample_rate as f32) * 0.04).round() as usize;
+        let interval = ((sample_rate as f32) * 0.01).round() as usize;
+        let inner = unsafe { stretch::signalsmith_stretch_create(1, block.max(256), interval.max(64)) };
         assert!(!inner.is_null(), "Signalsmith Stretch did not start");
         Self { inner }
     }
@@ -104,7 +108,7 @@ impl Voice {
     pub fn new(sample_rate: u32) -> Self {
         let mut voice = Self {
             sample_rate,
-            stretch: Stretch::preset_default(sample_rate),
+            stretch: Stretch::low_latency(sample_rate),
             semitones: f32::NAN,
             formant: f32::NAN,
         };
@@ -228,6 +232,13 @@ mod tests {
             s1 = s0;
         }
         s1 * s1 + s2 * s2 - coeff * s1 * s2
+    }
+
+    #[test]
+    fn latency_stays_under_a_tenth_of_a_second() {
+        let voice = Voice::new(48_000);
+        let frames = voice.latency_frames();
+        assert!(frames < 4_800, "algorithm latency is {frames} frames");
     }
 
     #[test]

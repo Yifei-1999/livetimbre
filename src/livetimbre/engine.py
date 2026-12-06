@@ -9,7 +9,7 @@ import numpy as np
 
 from livetimbre.presets import Timbre
 from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE, VoiceProcessor
-from livetimbre import winmm
+from livetimbre import wasapi
 
 
 class AudioEngine:
@@ -25,16 +25,18 @@ class AudioEngine:
         self.last_error = ""
         self.input_rms = 0.0
         self.output_rms = 0.0
+        self.hostapi = "WASAPI"
+        self.io_latency_ms = 0.0
         self._lock = threading.Lock()
         self._run = threading.Event()
         self._worker: threading.Thread | None = None
         self._in_q: queue.Queue | None = None
-        self._input: winmm.WaveInput | None = None
-        self._output: winmm.WaveOutput | None = None
-        self._monitor: winmm.WaveOutput | None = None
+        self._input: wasapi.WasapiInput | None = None
+        self._output: wasapi.WasapiOutput | None = None
+        self._monitor: wasapi.WasapiOutput | None = None
 
     def list_devices(self) -> list[dict]:
-        return winmm.list_devices()
+        return wasapi.list_devices()
 
     def set_timbre(self, timbre: Timbre) -> None:
         with self._lock:
@@ -52,18 +54,20 @@ class AudioEngine:
         self.monitor_device = monitor_device
         self.last_error = ""
         self.processor.reset()
-        self._in_q = queue.Queue(maxsize=8)
+        self._in_q = queue.Queue(maxsize=2)
         separate_monitor = monitor_device is not None and monitor_device != output_device
         self._run.set()
         try:
-            self._output = winmm.WaveOutput(output_device, self.sample_rate, self.block_size)
+            self._output = wasapi.WasapiOutput(output_device, self.sample_rate, self.block_size)
             self._output.start()
             if separate_monitor:
-                self._monitor = winmm.WaveOutput(monitor_device, self.sample_rate, self.block_size)
+                self._monitor = wasapi.WasapiOutput(monitor_device, self.sample_rate, self.block_size)
                 self._monitor.start()
             assert self._in_q is not None
-            self._input = winmm.WaveInput(input_device, self.sample_rate, self.block_size, self._in_q)
+            self._input = wasapi.WasapiInput(input_device, self.sample_rate, self.block_size, self._in_q)
             self._input.start()
+            monitor_ms = self._monitor.latency_ms if self._monitor is not None else 0.0
+            self.io_latency_ms = round(self._input.latency_ms + max(self._output.latency_ms, monitor_ms), 1)
         except Exception as exc:
             self.stop()
             self.last_error = str(exc)

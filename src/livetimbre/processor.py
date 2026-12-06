@@ -13,7 +13,7 @@ import numpy as np
 from livetimbre.presets import Timbre
 
 SAMPLE_RATE = 48000
-BLOCK_SIZE = 1024
+BLOCK_SIZE = 512
 FFT_SIZE = 1024
 HOP = 256
 

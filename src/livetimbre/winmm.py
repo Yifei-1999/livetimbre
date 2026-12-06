@@ -16,6 +16,8 @@ _WIM_DATA = 0x03C0
 _WOM_DONE = 0x03BD
 _WAVE_FORMAT_PCM = 1
 _OUTPUT_ID_BASE = 10000
+# Two queued blocks each way. Four blocks pushed the mouth-to-ear time past 100 ms.
+_BUFFER_COUNT = 2
 
 _IN_PROC = ctypes.WINFUNCTYPE(
     None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t
@@ -137,7 +139,7 @@ class WaveInput:
             output=False,
         )
         self._alive = True
-        for _ in range(4):
+        for _ in range(_BUFFER_COUNT):
             header, buffer = _blank_header(self.block_size * 2)
             self._headers.append(header)
             self._buffers.append(buffer)
@@ -213,7 +215,7 @@ class WaveOutput:
             output=True,
         )
         self._alive = True
-        for index in range(4):
+        for index in range(_BUFFER_COUNT):
             header, buffer = _blank_header(self.block_size * 2 * 2)
             header.dwUser = index
             self._headers.append(header)

@@ -8,10 +8,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from livetimbre.engine import AudioEngine
+from livetimbre.hotkeys import PresetHotkeys
 from livetimbre.models import ModelLibrary
 from livetimbre.presets import PresetStore, Timbre, load_settings, save_settings
 from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE
 from livetimbre.route import plan_route
+from livetimbre.wasapi import estimated_io_ms
 
 UI_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
@@ -26,16 +28,29 @@ class AppServer:
         self.settings = load_settings()
         self.voice_mode = _voice_mode(self.settings.get("voiceMode"))
         self.model_name = self.settings.get("model") if isinstance(self.settings.get("model"), str) else ""
+        self.monitor_enabled = self.settings.get("monitorEnabled") is not False
+        self.hotkeys = PresetHotkeys(self._select_preset_index)
         self._restore_last_timbre()
         handler = self._handler_class()
         self.httpd = ThreadingHTTPServer((host, port), handler)
 
     def serve(self) -> None:
+        self.hotkeys.start()
         try:
             self.httpd.serve_forever()
         finally:
+            self.hotkeys.stop()
             self.engine.stop()
             self.httpd.server_close()
+
+    def _select_preset_index(self, index: int) -> None:
+        presets = self.store.list_presets()
+        if index < 0 or index >= len(presets):
+            return
+        timbre = Timbre.from_dict(presets[index])
+        self.engine.set_timbre(timbre)
+        self.settings["lastPreset"] = timbre.name
+        save_settings(self.settings)
 
     def _restore_last_timbre(self) -> None:
         name = self.settings.get("lastPreset")
@@ -177,12 +192,14 @@ class AppServer:
                 raise ValueError("没有这个模型") from exc
             if not readiness["ready"]:
                 raise ValueError(readiness["detail"])
+        if "monitorEnabled" in payload:
+            self.monitor_enabled = bool(payload["monitorEnabled"])
         chosen = {
             "inputDevice": _device(payload.get("inputDevice", self.settings.get("inputDevice"))),
             "outputDevice": _device(payload.get("outputDevice", self.settings.get("outputDevice"))),
             "monitorDevice": _device(payload.get("monitorDevice", self.settings.get("monitorDevice"))),
         }
-        route = plan_route(self.engine.list_devices(), chosen)
+        route = plan_route(self.engine.list_devices(), chosen, monitor_enabled=self.monitor_enabled)
         if not route["ready"]:
             raise ValueError(route["message"])
         try:
@@ -192,7 +209,9 @@ class AppServer:
             raise
         self.settings["inputDevice"] = self.engine.input_device
         self.settings["outputDevice"] = self.engine.output_device
-        self.settings["monitorDevice"] = self.engine.monitor_device
+        if self.monitor_enabled:
+            self.settings["monitorDevice"] = self.engine.monitor_device
+        self.settings["monitorEnabled"] = self.monitor_enabled
         self.settings["lastPreset"] = self.engine.current_timbre().name
         self.settings["voiceMode"] = self.voice_mode
         self.settings["model"] = self.model_name
@@ -230,7 +249,7 @@ class AppServer:
             "outputDevice": self.engine.output_device if self.engine.running else self.settings.get("outputDevice"),
             "monitorDevice": self.engine.monitor_device if self.engine.running else self.settings.get("monitorDevice"),
         }
-        return plan_route(self.engine.list_devices(), chosen)
+        return plan_route(self.engine.list_devices(), chosen, monitor_enabled=self.monitor_enabled)
 
     def state(self) -> dict:
         timbre = self.engine.current_timbre()
@@ -247,9 +266,13 @@ class AppServer:
             "dsp": self.engine.processor.backend,
             "latencyMs": latency_ms,
             "bufferMs": buffer_ms,
+            "ioLatencyMs": self.engine.io_latency_ms if self.engine.running else estimated_io_ms(),
+            "hostapi": self.engine.hostapi,
             "levels": {"input": self.engine.input_rms, "output": self.engine.output_rms},
             "route": self._route(),
             "voice": self.voice_state(),
+            "monitorEnabled": self.monitor_enabled,
+            "hotkeys": self.hotkeys.registered,
         }
 
 

@@ -54,6 +54,16 @@ class RouteTests(unittest.TestCase):
         route = plan_route(devices)
         self.assertEqual(route["inputDevice"], 1)
 
+    def test_monitor_stays_closed_when_ear_return_is_off(self):
+        devices = [
+            _input(0, "麦克风"),
+            _output(10000, "扬声器"),
+            _output(10001, "CABLE Input (VB-Audio Virtual C"),
+        ]
+        route = plan_route(devices, monitor_enabled=False)
+        self.assertIsNone(route["monitorDevice"])
+        self.assertEqual(route["outputDevice"], 10001)
+
     def test_voicemeeter_input_is_the_stream_output(self):
         devices = [
             _input(0, "VoiceMeeter Output"),
