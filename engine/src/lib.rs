@@ -332,12 +332,25 @@ pub unsafe extern "C" fn lt_denoise_process(
     let Some(denoiser) = denoiser.as_mut() else {
         return;
     };
-    if input.is_null() || output.is_null() || frames < Denoiser::frame_size() {
+    let frame = Denoiser::frame_size();
+    if input.is_null() || output.is_null() || frame == 0 || frames < frame {
         return;
     }
     let input = std::slice::from_raw_parts(input, frames);
     let output = std::slice::from_raw_parts_mut(output, frames);
-    denoiser.process_frame(input, output);
+    // RNNoise accepts one frame at a time. Walk every whole frame so a longer
+    // buffer is not left with an unprocessed tail. A leftover partial frame is
+    // copied through, because it cannot be denoised on its own.
+    let whole = frames - frames % frame;
+    for (chunk_in, chunk_out) in input[..whole]
+        .chunks_exact(frame)
+        .zip(output[..whole].chunks_exact_mut(frame))
+    {
+        denoiser.process_frame(chunk_in, chunk_out);
+    }
+    if whole < frames {
+        output[whole..].copy_from_slice(&input[whole..]);
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +483,38 @@ mod tests {
         let moved = tone_energy(&output[skip..], 360.0, 48_000.0);
         assert!(cleaned < noisy * 0.55, "noise stayed, cleaned={cleaned:.3} noisy={noisy:.3}");
         assert!(kept > moved, "the tone moved, kept={kept:.3} moved={moved:.3}");
+    }
+
+    #[test]
+    fn denoise_process_covers_every_frame() {
+        let frame = super::Denoiser::frame_size();
+        let tail = 17;
+        let frames = frame * 2 + tail;
+        let mut state = 0u64;
+        let mut input = Vec::with_capacity(frames);
+        for index in 0..frames {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((state >> 33) as i32 as f32) / 2147483648.0;
+            let tone = (2.0 * std::f32::consts::PI * 180.0 * index as f32 / 48_000.0).sin() * 0.25;
+            input.push(tone + noise * 0.2);
+        }
+
+        let mut sequential = super::Denoiser::new();
+        let mut expected = vec![0.0f32; frames];
+        for (chunk_in, chunk_out) in input[..frame * 2]
+            .chunks_exact(frame)
+            .zip(expected[..frame * 2].chunks_exact_mut(frame))
+        {
+            sequential.process_frame(chunk_in, chunk_out);
+        }
+        expected[frame * 2..].copy_from_slice(&input[frame * 2..]);
+
+        let mut batched = super::Denoiser::new();
+        let mut output = vec![42.0f32; frames];
+        unsafe {
+            super::lt_denoise_process(&mut batched, input.as_ptr(), output.as_mut_ptr(), frames);
+        }
+        assert_eq!(output, expected);
     }
 
     fn roughness(samples: &[f32]) -> f32 {

@@ -86,7 +86,7 @@ class RustStretch:
 
 
 class RustDenoiser:
-    """One RNNoise state. Each call takes and returns one 480-sample frame."""
+    """One RNNoise state. Samples are denoised in frames of `frame_size`."""
 
     def __init__(self):
         dll = _load()
@@ -106,9 +106,9 @@ class RustDenoiser:
 
     def process(self, samples: np.ndarray) -> np.ndarray:
         block = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
-        output = np.empty(self.frame_size, dtype=np.float32)
         if block.size < self.frame_size:
-            return output
+            return np.empty(self.frame_size, dtype=np.float32)
+        output = np.empty(block.size, dtype=np.float32)
         self._dll.lt_denoise_process(
             self.handle,
             block.ctypes.data_as(POINTER(c_float)),
