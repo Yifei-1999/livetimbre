@@ -1,0 +1,12 @@
+{
+  "name": "小猫",
+  "pitchSemitones": 12.0,
+  "formant": 1.9,
+  "gateThresholdDb": -48,
+  "presenceDb": 6.0,
+  "mix": 1,
+  "room": 0,
+  "edge": 0.42,
+  "machine": 0,
+  "note": "小动物。音高和共振峰都比可爱更往上。"
+}

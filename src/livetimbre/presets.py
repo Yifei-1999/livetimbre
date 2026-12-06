@@ -7,6 +7,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from livetimbre.hotkeys import normalize_hotkey
+
 
 def app_dir() -> Path:
     base = os.environ.get("APPDATA")
@@ -27,9 +29,11 @@ class Timbre:
     mix: float = 1.0
     room: float = 0.0
     edge: float = 0.0
+    machine: float = 0.0
     speed: float = 1.0
     compress: float = 0.0
     denoise: float = 0.0
+    hotkey: str = ""
     note: str = ""
 
     def clamp(self) -> Timbre:
@@ -45,9 +49,11 @@ class Timbre:
             mix=_clamp(self.mix, 0.0, 1.0),
             room=_clamp(self.room, 0.0, 0.45),
             edge=_clamp(self.edge, 0.0, 1.0),
+            machine=_clamp(self.machine, 0.0, 1.0),
             speed=_clamp(self.speed, 0.8, 1.25),
             compress=_clamp(self.compress, 0.0, 1.0),
             denoise=_clamp(self.denoise, 0.0, 1.0),
+            hotkey=normalize_hotkey(self.hotkey),
             note=str(self.note)[:200],
         )
 
@@ -63,9 +69,11 @@ class Timbre:
             "mix": self.mix,
             "room": self.room,
             "edge": self.edge,
+            "machine": self.machine,
             "speed": self.speed,
             "compress": self.compress,
             "denoise": self.denoise,
+            "hotkey": self.hotkey,
             "note": self.note,
         }
 
@@ -88,9 +96,11 @@ class Timbre:
             mix=float(data.get("mix", 1.0)),
             room=float(data.get("room", data.get("reverbMix", 0.0))),
             edge=float(data.get("edge", 0.0)),
+            machine=float(data.get("machine", 0.0)),
             speed=float(data.get("speed", 1.0)),
             compress=float(data.get("compress", 0.0)),
             denoise=float(data.get("denoise", 0.0)),
+            hotkey=str(data.get("hotkey", "")),
             note=str(data.get("note", "")),
         ).clamp()
 

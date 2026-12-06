@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from livetimbre.hotkeys import conflicting_name, custom_chords, normalize_hotkey
 from livetimbre.presets import PresetStore, Timbre
 
 
@@ -19,6 +20,7 @@ class PresetTests(unittest.TestCase):
                 "highDb": -40,
                 "compress": 3,
                 "denoise": 4,
+                "machine": 4,
                 "mix": 3,
                 "reverbMix": 0.9,
                 "note": "试",
@@ -33,9 +35,11 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(timbre.high_db, -12.0)
         self.assertEqual(timbre.compress, 1.0)
         self.assertEqual(timbre.denoise, 1.0)
+        self.assertEqual(timbre.machine, 1.0)
         self.assertEqual(timbre.mix, 1.0)
         self.assertEqual(timbre.room, 0.45)
         self.assertEqual(timbre.speed, 1.0)
+        self.assertEqual(timbre.hotkey, "")
         again = Timbre.from_dict(json.loads(json.dumps(timbre.to_dict())))
         self.assertEqual(again, timbre)
 
@@ -56,6 +60,31 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(listed[0]["pitchSemitones"], -2)
             store.delete_user("原声")
             self.assertEqual(store.list_presets()[0]["source"], "bundled")
+
+    def test_hotkey_is_saved_and_rejects_a_duplicate(self):
+        stored = Timbre.from_dict({"name": "卡通", "hotkey": "Ctrl + Alt + K"})
+        self.assertEqual(stored.hotkey, "ctrl+alt+k")
+        self.assertEqual(normalize_hotkey("ctrl+alt+1"), "")
+        self.assertEqual(normalize_hotkey("k"), "")
+        presets = [
+            {"name": "卡通", "hotkey": "ctrl+alt+k"},
+            {"name": "大叔", "hotkey": "ctrl+shift+u"},
+        ]
+        self.assertEqual(conflicting_name(presets, "ctrl+alt+k", "女声"), "卡通")
+        self.assertEqual(conflicting_name(presets, "ctrl+alt+k", "卡通"), "")
+        chords = custom_chords(presets)
+        self.assertEqual(chords[0][0], "卡通")
+        self.assertEqual(chords[1][0], "大叔")
+        self.assertEqual(chords[0][2], ord("K"))
+
+    def test_bundled_robot_and_kitten(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = PresetStore(user_dir=Path(temp))
+            robot = store.get("机器人")
+            kitten = store.get("小猫")
+        self.assertGreater(robot.machine, 0.5)
+        self.assertEqual(kitten.machine, 0.0)
+        self.assertGreater(kitten.pitch_semitones, 10.0)
 
     def test_rejects_nameless_preset(self):
         with self.assertRaises(ValueError):

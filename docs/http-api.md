@@ -98,7 +98,7 @@
 供电平条轮询，大约每 120 ms 一次。
 
 ```json
-{ "input": 0.01, "output": 0.02, "running": true, "timbre": "原声", "monitorEnabled": true, "actualSpeed": 1.0, "speedDelayMs": 0.0 }
+{ "input": 0.01, "output": 0.02, "running": true, "timbre": "原声", "monitorEnabled": true, "monitorLevel": 1.0, "actualSpeed": 1.0, "speedDelayMs": 0.0 }
 ```
 
 数值是最近一块的 RMS，线性幅度，不是 dB。静音时接近 0。
@@ -153,10 +153,10 @@
 
 ## POST /api/monitor
 
-直播过程中开关耳返。`enabled` 为 false 时关掉监听那一路，推流输出保持不动。
+直播过程中开关耳返，或只改耳返音量。`enabled` 为 false 时关掉监听那一路，推流输出保持不动。`level` 是 0 到 1，只乘在耳机那一路上。只传其中一个字段时，另一个保持原样。
 
 ```json
-{ "enabled": false }
+{ "enabled": false, "level": 0.4 }
 ```
 
 ## POST /api/measure
@@ -168,6 +168,10 @@
 ```
 
 听到时返回 `heard: true`、`mouthToEarMs`、`loopMs`、`algorithmMs` 和一句 `detail`。能对上播放端回环时还有 `engineMs`（Windows 缓冲）和 `hardwareMs`（耳机和空气）。麦克风没收回来时 `heard` 为 false。
+
+## POST /api/file
+
+正文是整段 wav，最大 40 MB。用当前参数音色和音质档处理，响应是 16 位、48000 Hz、单声道 wav。不打开麦克风。模型音色还不能处理文件，会返回 400。语速作用在整段上，文件会变长或变短，不受直播里 200 ms 的限制。
 
 ## POST /api/stop
 

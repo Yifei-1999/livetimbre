@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from livetimbre.presets import Timbre
-from livetimbre.processor import SAMPLE_RATE, Compressor, PhaseVocoder, SmallReverb, SpeechDenoiser, ToneEQ, VoiceProcessor
+from livetimbre.processor import SAMPLE_RATE, Compressor, MachineTone, PhaseVocoder, SmallReverb, SpeechDenoiser, ToneEQ, VoiceProcessor
 
 
 def _sine(frequency: float, seconds: float = 1.0, amplitude: float = 0.4) -> np.ndarray:
@@ -131,6 +131,13 @@ class ProcessorTests(unittest.TestCase):
         ratio = float(np.sqrt(np.mean(lifted**2)) / np.sqrt(np.mean(quiet**2)))
         self.assertGreater(ratio, 1.4)
         self.assertLess(ratio, 2.4)
+
+    def test_machine_off_is_the_original_block(self):
+        tone = MachineTone(SAMPLE_RATE)
+        block = _sine(180.0, seconds=0.2, amplitude=0.3)
+        np.testing.assert_array_equal(tone.process(block, 0.0), block)
+        rung = tone.process(block, 1.0)
+        self.assertLess(_correlation(rung, block), 0.75)
 
     def test_denoise_off_is_the_original_block(self):
         denoiser = SpeechDenoiser(SAMPLE_RATE)

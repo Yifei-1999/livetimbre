@@ -1,0 +1,14 @@
+{
+  "name": "机器人",
+  "pitchSemitones": -2.0,
+  "formant": 0.62,
+  "gateThresholdDb": -46,
+  "presenceDb": 2.0,
+  "highDb": -3.0,
+  "mix": 1,
+  "room": 0.04,
+  "edge": 0.06,
+  "machine": 0.72,
+  "compress": 0.35,
+  "note": "金属调制。口播不要开太大，角色和旁白可以用。"
+}

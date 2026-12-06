@@ -133,6 +133,14 @@
       gap: 8px;
     }
     .savebar { grid-template-columns: 1fr auto auto; padding: 0 18px 18px; }
+    .hotkey-row {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 8px;
+      align-items: center;
+      padding: 0 18px 8px;
+    }
+    .hotkey-row output { color: var(--accent); }
     input[type="text"], select, textarea {
       width: 100%;
       background: var(--panel-2);
@@ -188,7 +196,7 @@
     <div class="mark">Lt</div>
     <div>
       <h1>LiveTimbre</h1>
-      <p class="sub">女声、男声、可爱、卡通 · 只在这台电脑上处理</p>
+      <p class="sub">女声、男声、可爱、卡通、机器人、小猫 · 只在这台电脑上处理</p>
     </div>
     <div class="grow"></div>
     <div class="status" id="latency">算法延迟 —</div>
@@ -237,6 +245,11 @@
           <p class="hint" id="edge-hint">可爱略加一点，卡通可以加多。女声和男声保持很低，否则会发劈。</p>
         </div>
         <div class="slider">
+          <header><label for="machine">金属</label><output id="machine-out">0%</output></header>
+          <input id="machine" type="range" min="0" max="1" step="0.01" value="0" />
+          <p class="hint">机器人用得多。0 是关掉。它跟在变调后面，给声音一层固定的金属调制。</p>
+        </div>
+        <div class="slider">
           <header><label for="low">低频</label><output id="low-out">0.0 dB</output></header>
           <input id="low" type="range" min="-12" max="12" step="0.1" value="0" />
           <p class="hint">口播可以略抬一点，听起来更厚。轰麦就往左收。</p>
@@ -278,6 +291,13 @@
         <label for="note">备注</label>
         <textarea id="note" placeholder="这个音色适合什么场景"></textarea>
       </div>
+      <div class="hotkey-row">
+        <span>全局热键 <output id="hotkey-out">未设置</output></span>
+        <button id="hotkey-set" class="ghost" type="button">按下设置</button>
+        <button id="hotkey-clear" class="ghost" type="button">清除</button>
+      </div>
+      <input id="hotkey" type="hidden" value="" />
+      <p class="hint" id="hotkey-hint">Ctrl+Alt+1 到 9 仍按列表顺序切换。再给这个音色一个全局键，保存到本机之后，在别的软件前面也能切过来。</p>
       <div class="savebar">
         <input id="timbre-name" type="text" maxlength="40" placeholder="音色名字" />
         <button id="save" class="ghost" type="button">保存到本机</button>
@@ -294,10 +314,19 @@
         <select id="output-device"></select>
         <label for="monitor-enabled"><input id="monitor-enabled" type="checkbox" checked /> 耳返</label>
         <select id="monitor-device"></select>
-        <p class="hint">耳返默认开着。关掉后只把声音送去推流麦。Ctrl+Alt+1 到 9 在别的软件前面也能切音色。</p>
+        <div class="slider">
+          <header><label for="monitor-level">耳返音量</label><output id="monitor-level-out">100%</output></header>
+          <input id="monitor-level" type="range" min="0" max="1" step="0.01" value="1" />
+        </div>
+        <p class="hint">耳返默认开着，音量默认 100%。音量只改耳机，推流麦保持原样。关掉后只把声音送去推流麦。Ctrl+Alt+1 到 9 在别的软件前面也能切音色。</p>
         <p class="hint">部分竞技游戏和直播平台限制变声。开播前先看那一边的规则，避免账号受影响。</p>
         <button id="measure" class="ghost" type="button">测量嘴到耳</button>
         <p class="hint">会从耳返设备放一声很短的测试音，麦克风收回来后就关掉。直播进行中不能测。</p>
+        <label class="file">
+          处理已有录音
+          <input id="recording" type="file" accept="audio/wav,.wav" hidden />
+        </label>
+        <p id="file-status" class="hint">用当前音色和音质档处理整段 wav，然后下载。语速作用在整段上。</p>
         <div class="meter"><div class="meter-label">输入 <b id="in-db">—</b></div><div class="meter-bar"><i id="in-meter"></i></div></div>
         <div class="meter"><div class="meter-label">输出 <b id="out-db">—</b></div><div class="meter-bar"><i id="out-meter"></i></div></div>
         <label class="file">
@@ -310,13 +339,14 @@
   </main>
   <footer>
     推流麦由软件自动选择。直播软件里把麦克风选成提示里的采集端。监听选耳机，自己听一路，直播间听另一路。
-    页面在前台时，数字键 1 到 9 切换列表里的音色。调好的参数在「保存到本机」之后写到本机 AppData，不会进 Git 仓库。
+    页面在前台时，数字键 1 到 9 切换列表里的音色。每个音色还可以另设一个全局热键，保存到本机之后生效。调好的参数写到本机 AppData，不会进 Git 仓库。
   </footer>
   <script>
     const $ = (id) => document.getElementById(id);
     let presets = [];
     let activeName = "原声";
     let running = false;
+    let capturingHotkey = false;
     let lastIo = "—";
     let lastBuffer = "—";
 
@@ -345,9 +375,11 @@
         mix: Number($("mix").value),
         room: Number($("room").value),
         edge: Number($("edge").value),
+        machine: Number($("machine").value),
         speed: Number($("speed").value),
         compress: Number($("compress").value),
         denoise: Number($("denoise").value),
+        hotkey: $("hotkey").value,
         note: $("note").value,
       };
     }
@@ -374,9 +406,40 @@
       $("edge-out").textContent = $("edge").disabled
         ? "口播关闭"
         : `${Math.round(Number($("edge").value) * 100)}%`;
+      $("machine-out").textContent = `${Math.round(Number($("machine").value) * 100)}%`;
       $("speed-out").textContent = `${Number($("speed").value).toFixed(2)}×`;
       $("compress-out").textContent = `${Math.round(Number($("compress").value) * 100)}%`;
       $("denoise-out").textContent = `${Math.round(Number($("denoise").value) * 100)}%`;
+      $("hotkey-out").textContent = hotkeyLabel($("hotkey").value);
+    }
+
+    function chordFromEvent(event) {
+      const parts = [];
+      if (event.ctrlKey) parts.push("ctrl");
+      if (event.altKey) parts.push("alt");
+      if (event.shiftKey) parts.push("shift");
+      if (event.metaKey) parts.push("win");
+      let key = "";
+      if (event.code && event.code.startsWith("Key") && event.code.length === 4) key = event.code.slice(3).toLowerCase();
+      else if (event.code && event.code.startsWith("Digit")) key = event.code.slice(5);
+      else if (/^F([1-9]|1[0-2])$/.test(event.key)) key = event.key.toLowerCase();
+      if (!key) return { error: "用字母、数字或 F1 到 F12。" };
+      if (!(event.ctrlKey || event.altKey)) return { error: "需要带上 Ctrl 或 Alt。" };
+      if (event.ctrlKey && event.altKey && !event.shiftKey && !event.metaKey && key >= "1" && key <= "9") {
+        return { error: "Ctrl+Alt+1 到 9 留给列表顺序。" };
+      }
+      return { chord: parts.concat(key).join("+") };
+    }
+
+    function hotkeyLabel(value) {
+      if (!value) return "未设置";
+      return value.split("+").map((part) => {
+        if (part === "ctrl") return "Ctrl";
+        if (part === "alt") return "Alt";
+        if (part === "shift") return "Shift";
+        if (part === "win") return "Win";
+        return part.toUpperCase();
+      }).join("+");
     }
 
     function applyTimbre(timbre, source) {
@@ -391,9 +454,11 @@
       $("mix").value = timbre.mix;
       $("room").value = timbre.room;
       $("edge").value = timbre.edge || 0;
+      $("machine").value = timbre.machine || 0;
       $("speed").value = timbre.speed || 1;
       $("compress").value = timbre.compress || 0;
       $("denoise").value = timbre.denoise || 0;
+      $("hotkey").value = timbre.hotkey || "";
       $("note").value = timbre.note || "";
       paintOutputs();
       for (const button of document.querySelectorAll(".preset")) {
@@ -418,7 +483,9 @@
         tag.textContent = preset.source === "user" ? "自建" : "示例";
         title.appendChild(tag);
         const note = document.createElement("small");
-        note.textContent = preset.note || `${preset.pitchSemitones} 半音 · 共振峰 ${preset.formant}`;
+        const chord = preset.hotkey ? hotkeyLabel(preset.hotkey) : "";
+        const detail = preset.note || `${preset.pitchSemitones} 半音 · 共振峰 ${preset.formant}`;
+        note.textContent = chord ? `${chord} · ${detail}` : detail;
         button.append(title, note);
         button.addEventListener("click", () => selectPreset(preset));
         root.appendChild(button);
@@ -504,6 +571,7 @@
           $("monitor-enabled").checked = levels.monitorEnabled;
           $("monitor-device").disabled = !levels.monitorEnabled;
         }
+        paintMonitorLevel(levels.monitorLevel);
         if (levels.profile) paintProfile(levels.profile);
         if (typeof levels.latencyMs === "number") paintLatency(levels.latencyMs);
       } catch (error) {
@@ -530,6 +598,7 @@
       $("route").textContent = route.message || "";
       $("monitor-enabled").checked = state.monitorEnabled !== false;
       $("monitor-device").disabled = !$("monitor-enabled").checked;
+      paintMonitorLevel(state.monitorLevel);
       renderModels(state.voice || { mode: "parametric", model: null });
       lastIo = state.ioLatencyMs == null ? "—" : state.ioLatencyMs;
       lastBuffer = state.bufferMs;
@@ -539,7 +608,7 @@
       await refreshLevels();
     }
 
-    for (const id of ["pitch", "formant", "speed", "edge", "low", "presence", "high", "gate", "denoise", "mix", "room", "compress", "note", "timbre-name"]) {
+    for (const id of ["pitch", "formant", "speed", "edge", "machine", "low", "presence", "high", "gate", "denoise", "mix", "room", "compress", "note", "timbre-name"]) {
       $(id).addEventListener("input", scheduleAudition);
     }
 
@@ -584,6 +653,26 @@
     $("profile-live").addEventListener("click", () => chooseProfile("live"));
     $("profile-speech").addEventListener("click", () => chooseProfile("speech"));
 
+    function paintMonitorLevel(level) {
+      if (document.activeElement === $("monitor-level") || typeof level !== "number") return;
+      $("monitor-level").value = String(level);
+      $("monitor-level-out").textContent = `${Math.round(level * 100)}%`;
+    }
+
+    $("monitor-level").addEventListener("input", async () => {
+      const level = Number($("monitor-level").value);
+      $("monitor-level-out").textContent = `${Math.round(level * 100)}%`;
+      try {
+        await api("/api/monitor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ level }),
+        });
+      } catch (error) {
+        showError(error.message);
+      }
+    });
+
     $("monitor-enabled").addEventListener("change", async () => {
       $("monitor-device").disabled = !$("monitor-enabled").checked;
       try {
@@ -594,6 +683,49 @@
         });
       } catch (error) {
         showError(error.message);
+      }
+    });
+
+    async function processRecordingFile(file) {
+      const status = $("file-status");
+      status.textContent = "正在处理…";
+      const response = await fetch("/api/audition", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(timbreFromForm()),
+      });
+      const audition = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(audition.error || "没有把当前音色送进去");
+      const rendered = await fetch("/api/file", {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: file,
+      });
+      if (!rendered.ok) {
+        const failed = await rendered.json().catch(() => ({}));
+        throw new Error(failed.error || "处理失败");
+      }
+      const blob = await rendered.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const stem = file.name.replace(/\.wav$/i, "") || "livetimbre";
+      link.href = url;
+      link.download = `${stem}-livetimbre.wav`;
+      link.click();
+      URL.revokeObjectURL(url);
+      status.textContent = "已生成，开始下载。";
+    }
+
+    $("recording").addEventListener("change", async () => {
+      const file = $("recording").files && $("recording").files[0];
+      $("recording").value = "";
+      if (!file) return;
+      try {
+        showError("");
+        await processRecordingFile(file);
+      } catch (error) {
+        showError(error.message);
+        $("file-status").textContent = "用当前音色和音质档处理整段 wav，然后下载。语速作用在整段上。";
       }
     });
 
@@ -776,7 +908,40 @@
       }
     });
 
+    $("hotkey-set").addEventListener("click", () => {
+      capturingHotkey = true;
+      $("hotkey-out").textContent = "请按组合键";
+      $("hotkey-hint").textContent = "按下带 Ctrl 或 Alt 的字母、数字或 F1 到 F12。Esc 取消。";
+    });
+
+    $("hotkey-clear").addEventListener("click", () => {
+      capturingHotkey = false;
+      $("hotkey").value = "";
+      $("hotkey-hint").textContent = "Ctrl+Alt+1 到 9 仍按列表顺序切换。再给这个音色一个全局键，保存到本机之后，在别的软件前面也能切过来。";
+      paintOutputs();
+    });
+
     document.addEventListener("keydown", (event) => {
+      if (capturingHotkey) {
+        event.preventDefault();
+        if (event.key === "Escape") {
+          capturingHotkey = false;
+          $("hotkey-hint").textContent = "Ctrl+Alt+1 到 9 仍按列表顺序切换。再给这个音色一个全局键，保存到本机之后，在别的软件前面也能切过来。";
+          paintOutputs();
+          return;
+        }
+        if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
+        const chord = chordFromEvent(event);
+        capturingHotkey = false;
+        $("hotkey-hint").textContent = chord.error
+          || "Ctrl+Alt+1 到 9 仍按列表顺序切换。再给这个音色一个全局键，保存到本机之后，在别的软件前面也能切过来。";
+        if (chord.chord) {
+          $("hotkey").value = chord.chord;
+          showError("");
+        }
+        paintOutputs();
+        return;
+      }
       if (event.target.matches("input, textarea")) return;
       const index = Number(event.key) - 1;
       if (index >= 0 && index < presets.length && event.key >= "1" && event.key <= "9") {

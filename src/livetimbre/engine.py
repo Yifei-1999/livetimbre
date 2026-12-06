@@ -21,6 +21,8 @@ class AudioEngine:
         self.input_device: int | None = None
         self.output_device: int | None = None
         self.monitor_device: int | None = None
+        self.monitor_level = 1.0
+        self._monitor_gain = 1.0
         self.running = False
         self.last_error = ""
         self.input_rms = 0.0
@@ -56,6 +58,7 @@ class AudioEngine:
         self.input_device = input_device
         self.output_device = output_device
         self.monitor_device = monitor_device
+        self._monitor_gain = self.monitor_level
         self.last_error = ""
         self.processor.reset()
         self._in_q = queue.Queue(maxsize=2)
@@ -105,12 +108,14 @@ class AudioEngine:
             self.input_rms = _rms(block)
             output = None
             monitor = None
+            level = self.monitor_level
             try:
                 # The lock covers the processor so a profile change cannot free the stretcher mid-block.
                 with self._lock:
                     timbre = self.timbre
                     output = self._output
                     monitor = self._monitor
+                    level = self.monitor_level
                     processed = self.processor.process(block, timbre)
             except Exception as exc:
                 self.last_error = str(exc)
@@ -121,7 +126,17 @@ class AudioEngine:
             if output is not None:
                 output.write(processed)
             if monitor is not None:
-                monitor.write(processed)
+                heard = scale_block(processed, self._monitor_gain, level)
+                self._monitor_gain = level
+                monitor.write(heard)
+            else:
+                self._monitor_gain = level
+
+    def set_monitor_level(self, level: float) -> float:
+        clamped = float(np.clip(level, 0.0, 1.0))
+        with self._lock:
+            self.monitor_level = clamped
+        return clamped
 
     def set_monitor(self, monitor_device: int | None) -> None:
         with self._lock:
@@ -136,6 +151,20 @@ class AudioEngine:
         opened.start()
         with self._lock:
             self._monitor = opened
+
+
+def scale_block(samples: np.ndarray, start: float, end: float) -> np.ndarray:
+    """Fade one block from start to end. Full level returns the same array."""
+    if samples.size == 0:
+        return samples
+    if abs(start - 1.0) < 1e-4 and abs(end - 1.0) < 1e-4:
+        return samples
+    if abs(start - end) < 1e-4:
+        if abs(end) < 1e-4:
+            return np.zeros_like(samples)
+        return np.asarray(samples * end, dtype=np.float32)
+    ramp = np.linspace(start, end, samples.shape[0], dtype=np.float32)
+    return samples * ramp
 
 
 def _rms(samples: np.ndarray) -> float:

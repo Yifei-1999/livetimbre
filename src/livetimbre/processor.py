@@ -458,6 +458,7 @@ class VoiceProcessor:
         self.gate = NoiseGate(sample_rate)
         self.denoiser = SpeechDenoiser(sample_rate)
         self.eq = ToneEQ(sample_rate)
+        self.machine = MachineTone(sample_rate)
         self.room = SmallReverb(sample_rate)
         self.compressor = Compressor(sample_rate)
         self._rate = RateQueue(sample_rate)
@@ -471,6 +472,7 @@ class VoiceProcessor:
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
+        self._machine = 0.0
         self._speed = 1.0
         self._compress = 0.0
         self._denoise = 0.0
@@ -505,6 +507,7 @@ class VoiceProcessor:
         self.gate.reset()
         self.denoiser.reset()
         self.eq.reset()
+        self.machine.reset()
         self.room.reset()
         self.compressor.reset()
         self.dry_delay.reset()
@@ -516,12 +519,63 @@ class VoiceProcessor:
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
+        self._machine = 0.0
         self._speed = 1.0
         self._compress = 0.0
         self._denoise = 0.0
         self._rate.reset()
 
-    def process(self, samples: np.ndarray, timbre: Timbre) -> np.ndarray:
+    def render(self, samples: np.ndarray, timbre: Timbre) -> np.ndarray:
+        """Process a whole recording. Speed changes the file length instead of the live 200 ms budget."""
+        audio = np.asarray(samples, dtype=np.float64).reshape(-1)
+        if audio.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        self.reset()
+        self._snap(timbre)
+        speed = self._speed
+        audio = np.concatenate((audio, np.zeros(max(self.delay_samples, BLOCK_SIZE), dtype=np.float64)))
+        parts: list[np.ndarray] = []
+        cursor = 0
+        while cursor < audio.shape[0]:
+            remain = int(audio.shape[0] - cursor)
+            if abs(speed - 1.0) < 0.005:
+                piece = audio[cursor : cursor + BLOCK_SIZE]
+                cursor += int(piece.shape[0])
+                if piece.shape[0] < BLOCK_SIZE:
+                    piece = np.pad(piece, (0, BLOCK_SIZE - piece.shape[0]))
+                parts.append(self.process(piece, timbre))
+                continue
+            full_need = max(1, int(round(BLOCK_SIZE * speed)))
+            if remain >= full_need:
+                need = full_need
+                out_len = BLOCK_SIZE
+            else:
+                need = remain
+                out_len = max(1, int(round(need / speed)))
+            piece = audio[cursor : cursor + need]
+            cursor += need
+            parts.append(self.process(piece, timbre, output_length=out_len))
+        return np.concatenate(parts).astype(np.float32)
+
+    def _snap(self, timbre: Timbre) -> None:
+        edge_target = 0.0 if self.profile == PROFILE_SPEECH else timbre.edge
+        denoise_target = timbre.denoise
+        if self.profile == PROFILE_SPEECH:
+            denoise_target = max(denoise_target, SPEECH_DENOISE)
+        self._pitch = float(timbre.pitch_semitones)
+        self._formant = float(timbre.formant)
+        self._low = float(timbre.low_db)
+        self._presence = float(timbre.presence_db)
+        self._high = float(timbre.high_db)
+        self._mix = float(timbre.mix)
+        self._room = float(timbre.room)
+        self._edge = float(edge_target)
+        self._machine = float(timbre.machine)
+        self._speed = float(np.clip(timbre.speed, SPEED_MIN, SPEED_MAX))
+        self._compress = float(timbre.compress)
+        self._denoise = float(denoise_target)
+
+    def process(self, samples: np.ndarray, timbre: Timbre, output_length: int | None = None) -> np.ndarray:
         block = np.asarray(samples, dtype=np.float64).reshape(-1)
         self._pitch = _approach(self._pitch, timbre.pitch_semitones, 0.45)
         self._formant = _approach(self._formant, timbre.formant, 0.45)
@@ -535,19 +589,26 @@ class VoiceProcessor:
         if self.profile == PROFILE_SPEECH:
             denoise_target = max(denoise_target, SPEECH_DENOISE)
         self._edge = _approach(self._edge, edge_target, 0.45)
+        self._machine = _approach(self._machine, timbre.machine, 0.45)
         self._speed = _approach(self._speed, timbre.speed, 0.45)
         self._compress = _approach(self._compress, timbre.compress, 0.45)
         self._denoise = _approach(self._denoise, denoise_target, 0.45)
 
         gated = self.gate.process(block, timbre.gate_db)
         cleaned = self.denoiser.process(gated, self._denoise)
-        chunk = self._rate.take(cleaned, self._speed)
-        wet = self.vocoder.stretch(chunk, block.shape[0], self._pitch, self._formant)
-        wet = _match_length(wet, block.shape[0])
+        out_len = int(block.shape[0] if output_length is None else output_length)
+        if output_length is None:
+            chunk = self._rate.take(cleaned, self._speed)
+        else:
+            chunk = cleaned
+        wet = self.vocoder.stretch(chunk, out_len, self._pitch, self._formant)
+        wet = _match_length(wet, out_len)
         wet = self.eq.process(wet, self._low, self._presence, self._high)
         wet = _cartoon_edge(wet, self._edge)
+        wet = self.machine.process(wet, self._machine)
         wet = self.room.process(wet, self._room)
-        dry = self.dry_delay.process(cleaned)
+        dry_in = cleaned if cleaned.shape[0] == out_len else _resample_linear(cleaned, out_len)
+        dry = self.dry_delay.process(dry_in)
         mixed = dry * (1.0 - self._mix) + wet * self._mix
         mixed = self.compressor.process(mixed, self._compress)
         peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
@@ -651,6 +712,28 @@ def _coef(sample_rate: int, time_ms: float) -> float:
     return float(np.exp(-1.0 / (sample_rate * time_ms / 1000.0)))
 
 
+class MachineTone:
+    """Ring modulation. Amount 0 leaves the samples untouched."""
+
+    def __init__(self, sample_rate: int, frequency: float = 70.0):
+        self.sample_rate = sample_rate
+        self.frequency = frequency
+        self.phase = 0.0
+
+    def reset(self) -> None:
+        self.phase = 0.0
+
+    def process(self, samples: np.ndarray, amount: float) -> np.ndarray:
+        if amount < 0.02 or samples.size == 0:
+            return samples
+        count = samples.shape[0]
+        steps = np.arange(count, dtype=np.float64)
+        carrier = np.sin(self.phase + 2.0 * np.pi * self.frequency * steps / self.sample_rate)
+        self.phase = float((self.phase + 2.0 * np.pi * self.frequency * count / self.sample_rate) % (2.0 * np.pi))
+        mix = float(amount) * 0.85
+        return samples * (1.0 - mix) + samples * carrier * mix
+
+
 def _cartoon_edge(samples: np.ndarray, amount: float) -> np.ndarray:
     """Even harmonics. Low values brighten a cute voice; higher values turn cartoon."""
     if amount < 0.02 or samples.size == 0:
@@ -664,6 +747,17 @@ def _cartoon_edge(samples: np.ndarray, amount: float) -> np.ndarray:
 
 def _approach(current: float, target: float, amount: float) -> float:
     return current + (target - current) * amount
+
+
+def _resample_linear(samples: np.ndarray, length: int) -> np.ndarray:
+    if samples.shape[0] == length:
+        return samples
+    if length <= 0:
+        return np.zeros(0, dtype=np.float64)
+    if samples.shape[0] == 0:
+        return np.zeros(length, dtype=np.float64)
+    positions = np.linspace(0.0, samples.shape[0] - 1, length)
+    return np.interp(positions, np.arange(samples.shape[0], dtype=np.float64), samples)
 
 
 def _match_length(samples: np.ndarray, length: int) -> np.ndarray:

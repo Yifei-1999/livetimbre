@@ -8,8 +8,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from livetimbre.engine import AudioEngine
+from livetimbre.files import process_recording
 from livetimbre.measure import measure_loopback
-from livetimbre.hotkeys import PresetHotkeys
+from livetimbre.hotkeys import PresetHotkeys, conflicting_name, custom_chords
 from livetimbre.models import ModelLibrary
 from livetimbre.presets import PresetStore, Timbre, load_settings, save_settings
 from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE
@@ -32,15 +33,17 @@ class AppServer:
         self.voice_mode = _voice_mode(self.settings.get("voiceMode"))
         self.model_name = self.settings.get("model") if isinstance(self.settings.get("model"), str) else ""
         self.monitor_enabled = self.settings.get("monitorEnabled") is not False
+        self.monitor_level = self.engine.set_monitor_level(_monitor_level(self.settings.get("monitorLevel", 1.0)))
         self.profile = _profile(self.settings.get("profile"))
         if self.profile != "live":
             self.engine.set_profile(self.profile)
-        self.hotkeys = PresetHotkeys(self._select_preset_index)
+        self.hotkeys = PresetHotkeys(self._select_preset_index, self._select_preset_name)
         self._restore_last_timbre()
         handler = self._handler_class()
         self.httpd = ThreadingHTTPServer((host, port), handler)
 
     def serve(self) -> None:
+        self.refresh_hotkeys()
         self.hotkeys.start()
         try:
             self.httpd.serve_forever()
@@ -59,6 +62,11 @@ class AppServer:
         save_settings(self.settings)
         return self.state()
 
+    def render_wav(self, data: bytes) -> bytes:
+        if self.voice_mode == "model":
+            raise ValueError("模型音色还不能处理整段录音，先切回参数音色")
+        return process_recording(data, self.engine.current_timbre(), self.profile)
+
     def set_profile(self, profile: str) -> dict:
         self.profile = _profile(profile)
         self.engine.set_profile(self.profile)
@@ -66,23 +74,40 @@ class AppServer:
         save_settings(self.settings)
         return self.state()
 
-    def set_monitor_enabled(self, enabled: bool) -> dict:
-        self.monitor_enabled = enabled
-        self.settings["monitorEnabled"] = enabled
-        if self.engine.running:
-            if not enabled:
-                self.engine.set_monitor(None)
-            else:
-                chosen = {
-                    "inputDevice": self.engine.input_device,
-                    "outputDevice": self.engine.output_device,
-                    "monitorDevice": self.settings.get("monitorDevice"),
-                }
-                route = plan_route(self.engine.list_devices(), chosen, monitor_enabled=True)
-                self.engine.set_monitor(route["monitorDevice"])
-                self.settings["monitorDevice"] = self.engine.monitor_device
-        save_settings(self.settings)
+    def set_monitor(self, enabled: bool | None = None, level=None) -> dict:
+        if level is not None:
+            self.monitor_level = self.engine.set_monitor_level(_monitor_level(level))
+            self.settings["monitorLevel"] = self.monitor_level
+        if enabled is not None:
+            self.monitor_enabled = bool(enabled)
+            self.settings["monitorEnabled"] = self.monitor_enabled
+            if self.engine.running:
+                if not self.monitor_enabled:
+                    self.engine.set_monitor(None)
+                else:
+                    chosen = {
+                        "inputDevice": self.engine.input_device,
+                        "outputDevice": self.engine.output_device,
+                        "monitorDevice": self.settings.get("monitorDevice"),
+                    }
+                    route = plan_route(self.engine.list_devices(), chosen, monitor_enabled=True)
+                    self.engine.set_monitor(route["monitorDevice"])
+                    self.settings["monitorDevice"] = self.engine.monitor_device
+        if enabled is not None or level is not None:
+            save_settings(self.settings)
         return self.state()
+
+    def refresh_hotkeys(self) -> None:
+        self.hotkeys.set_custom(custom_chords(self.store.list_presets()))
+
+    def _select_preset_name(self, name: str) -> None:
+        try:
+            timbre = self.store.get(name)
+        except KeyError:
+            return
+        self.engine.set_timbre(timbre)
+        self.settings["lastPreset"] = timbre.name
+        save_settings(self.settings)
 
     def _select_preset_index(self, index: int) -> None:
         presets = self.store.list_presets()
@@ -134,6 +159,7 @@ class AppServer:
                         return
                     name = parse_qs(parsed.query).get("name", [""])[0]
                     app.store.delete_user(name)
+                    app.refresh_hotkeys()
                     self._json(200, {"ok": True})
                 except KeyError:
                     self._json(404, {"error": "这是自带音色，不能删除。另存一个名字即可。"})
@@ -170,6 +196,7 @@ class AppServer:
                             "running": app.engine.running,
                             "timbre": app.engine.current_timbre().name,
                             "monitorEnabled": app.monitor_enabled,
+                            "monitorLevel": app.monitor_level,
                             "profile": app.profile,
                             "latencyMs": round(app.engine.processor.delay_samples / SAMPLE_RATE * 1000.0, 1),
                             "actualSpeed": round(app.engine.processor.actual_speed, 2),
@@ -184,6 +211,9 @@ class AppServer:
 
             def _post(self) -> None:
                 parsed = urlparse(self.path)
+                if parsed.path == "/api/file":
+                    self._file()
+                    return
                 payload = self._body()
                 if parsed.path == "/api/start":
                     app.start_from(payload)
@@ -200,7 +230,11 @@ class AppServer:
                     self._json(200, app.select_preset(str(payload.get("name", ""))))
                     return
                 if parsed.path == "/api/monitor":
-                    self._json(200, app.set_monitor_enabled(bool(payload.get("enabled", True))))
+                    enabled = bool(payload["enabled"]) if "enabled" in payload else None
+                    level = payload.get("level") if "level" in payload else None
+                    if enabled is None and level is None:
+                        enabled = True
+                    self._json(200, app.set_monitor(enabled, level))
                     return
                 if parsed.path == "/api/profile":
                     self._json(200, app.set_profile(str(payload.get("profile", ""))))
@@ -218,16 +252,37 @@ class AppServer:
                     return
                 if parsed.path in ("/api/audition", "/api/presets"):
                     timbre = Timbre.from_dict(payload)
+                    if parsed.path == "/api/presets":
+                        owner = conflicting_name(app.store.list_presets(), timbre.hotkey, timbre.name)
+                        if owner:
+                            raise ValueError(f"这个热键已经给了「{owner}」")
                     app.engine.set_timbre(timbre)
                     if parsed.path == "/api/presets":
                         stored = app.store.save_user(timbre)
                         app.settings["lastPreset"] = stored.name
                         save_settings(app.settings)
+                        app.refresh_hotkeys()
                         self._json(200, {"preset": stored.to_dict(), "source": "user"})
                         return
                     self._json(200, {"timbre": timbre.to_dict()})
                     return
                 self._json(404, {"error": "没有这个接口"})
+
+            def _file(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length <= 44:
+                    raise ValueError("请选 wav 文件")
+                if length > 40_000_000:
+                    raise ValueError("请选一段小于 40 MB 的 wav")
+                raw = self.rfile.read(length)
+                wav = app.render_wav(raw)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Disposition", 'attachment; filename="livetimbre.wav"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(wav)))
+                self.end_headers()
+                self.wfile.write(wav)
 
             def _body(self) -> dict:
                 length = int(self.headers.get("Content-Length", "0") or 0)
@@ -362,9 +417,20 @@ class AppServer:
             "route": self._route(),
             "voice": self.voice_state(),
             "monitorEnabled": self.monitor_enabled,
+            "monitorLevel": self.monitor_level,
             "profile": self.profile,
             "hotkeys": self.hotkeys.registered,
         }
+
+
+def _monitor_level(value) -> float:
+    try:
+        level = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if level != level:
+        return 1.0
+    return float(min(1.0, max(0.0, level)))
 
 
 def _profile(value) -> str:
