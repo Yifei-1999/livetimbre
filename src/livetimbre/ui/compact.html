@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LiveTimbre 小窗</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #12140f;
+      --panel: #1c1f18;
+      --line: #34392c;
+      --text: #f3f0e6;
+      --muted: #b0aa98;
+      --accent: #e2a23a;
+      --accent-ink: #2a1d08;
+      --danger: #e07a62;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    button, input { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 14px 8px;
+    }
+    .mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      display: grid;
+      place-items: center;
+      font-weight: 750;
+      flex: none;
+    }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.03em; }
+    .sub { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    #go {
+      margin-left: auto;
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-weight: 700;
+    }
+    #go.live { background: var(--danger); color: #2a100c; }
+    #error { min-height: 1.2em; margin: 0 14px; color: #ffd2c8; font-size: 12px; }
+    .presets {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 12px 14px;
+    }
+    .preset {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 12px;
+      padding: 10px 8px;
+      text-align: left;
+    }
+    .preset.active { border-color: var(--accent); color: var(--accent); }
+    .preset small { display: block; color: var(--muted); font-size: 11px; }
+    footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 14px 16px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="mark">Lt</div>
+    <div>
+      <h1 id="name">原声</h1>
+      <p class="sub" id="detail">参数音色</p>
+    </div>
+    <button id="go" type="button">开始</button>
+  </header>
+  <p id="error"></p>
+  <div class="presets" id="presets"></div>
+  <footer>
+    <label><input id="monitor" type="checkbox" checked /> 耳返</label>
+    <a href="/">主页面</a>
+  </footer>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let presets = [];
+    let running = false;
+
+    async function api(path, options) {
+      const response = await fetch(path, options);
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "请求失败");
+      return payload;
+    }
+
+    function paintLevels(levels) {
+      const name = levels.timbre || "原声";
+      $("name").textContent = name;
+      running = Boolean(levels.running);
+      $("go").textContent = running ? "停止" : "开始";
+      $("go").classList.toggle("live", running);
+      if (document.activeElement !== $("monitor") && typeof levels.monitorEnabled === "boolean") {
+        $("monitor").checked = levels.monitorEnabled;
+      }
+      for (const button of document.querySelectorAll(".preset")) {
+        button.classList.toggle("active", button.dataset.name === name);
+      }
+    }
+
+    function renderPresets() {
+      const root = $("presets");
+      root.replaceChildren();
+      presets.forEach((preset, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "preset";
+        button.dataset.name = preset.name;
+        const title = document.createElement("span");
+        title.textContent = `${index < 9 ? index + 1 + " " : ""}${preset.name}`;
+        const note = document.createElement("small");
+        note.textContent = preset.note || "";
+        button.append(title, note);
+        button.addEventListener("click", async () => {
+          try {
+            const state = await api("/api/preset", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: preset.name }),
+            });
+            $("error").textContent = "";
+            paintLevels({
+              timbre: state.timbre && state.timbre.name,
+              running: state.running,
+              monitorEnabled: state.monitorEnabled,
+            });
+          } catch (error) {
+            $("error").textContent = error.message;
+          }
+        });
+        root.appendChild(button);
+      });
+    }
+
+    async function refresh() {
+      try {
+        const levels = await api("/api/levels");
+        paintLevels(levels);
+      } catch (error) {
+        $("error").textContent = error.message;
+      }
+    }
+
+    $("go").addEventListener("click", async () => {
+      try {
+        const path = running ? "/api/stop" : "/api/start";
+        const state = await api(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ monitorEnabled: $("monitor").checked }),
+        });
+        $("error").textContent = "";
+        paintLevels({
+          timbre: state.timbre && state.timbre.name,
+          running: state.running,
+          monitorEnabled: state.monitorEnabled,
+        });
+      } catch (error) {
+        $("error").textContent = error.message;
+      }
+    });
+
+    $("monitor").addEventListener("change", async () => {
+      try {
+        await api("/api/monitor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: $("monitor").checked }),
+        });
+        $("error").textContent = "";
+      } catch (error) {
+        $("error").textContent = error.message;
+      }
+    });
+
+    api("/api/presets").then((presetData) => {
+      presets = presetData.presets;
+      renderPresets();
+      return refresh();
+    }).catch((error) => {
+      $("error").textContent = error.message;
+    });
+    setInterval(refresh, 700);
+  </script>
+</body>
+</html>

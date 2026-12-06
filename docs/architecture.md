@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-  mic["麦克风 WinMM"] --> queue["输入队列"]
+  mic["麦克风 WASAPI"] --> queue["输入队列"]
   queue --> worker["处理线程"]
   ui["index.html"] --> http["127.0.0.1:8731"]
   http --> engine["AudioEngine 当前音色"]
@@ -14,7 +14,7 @@ flowchart LR
   vocoder --> mon["监听设备"]
 ```
 
-监听设备和播放设备相同时只开一路输出。设备 id 为 `null` 时用 Windows 的默认映射器。
+监听设备和播放设备相同时只开一路输出。设备 id 为 `null` 时用 WASAPI 的默认控制台端点。
 
 ## 模块
 
@@ -40,15 +40,15 @@ flowchart LR
 | 包络平滑宽度 | 380 Hz | `PhaseVocoder._envelope_width_hz` |
 | 声卡 | WASAPI 共享模式，一段设备周期 | `wasapi.py` |
 
-采集是单声道 16-bit。处理用 `float32`，幅度约在 -1 到 1。播放写成双声道 16-bit，左右相同。
+采集和播放都是 32-bit float。处理用单声道 `float32`，幅度约在 -1 到 1。播放复制到各个声道。
 
-输入队列最多 8 块。满了就丢掉最旧的一块，避免麦克风回调被处理线程拖住。
+输入队列最多 2 块。满了就丢掉最旧的一块，避免采集线程被处理拖住。
 
 ## 处理器
 
 `VoiceProcessor.process` 对每一块：
 
-1. 把音高、共振峰、清晰度、湿声、房间各朝目标拉近 45%。
+1. 把音高、共振峰、语速、清晰度、湿声、房间、夸张各朝目标拉近 45%。语速离开 1 时，多出来的样本最多再留 200 ms。
 2. `NoiseGate`：包络高于阈值就打开，低于阈值 6 dB 才关上。
 3. 音高和共振峰。编译出 `livetimbre_dsp.dll` 时走 Signalsmith Stretch；没有这个库时走 `PhaseVocoder`。相位声码器分析相位偏差，把谐波残余按音高移到新的频率箱，再乘上按共振峰倍率挪过的谱包络。音高算法是 Stephan Bernsee 公开发表的相位声码器，实现是本仓库自己的。
 4. `PeakingEQ`：3.2 kHz 附近的一个峰。增益接近 0 dB 时直接跳过。

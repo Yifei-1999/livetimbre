@@ -27,6 +27,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(timbre.presence_db, 12.0)
         self.assertEqual(timbre.mix, 1.0)
         self.assertEqual(timbre.room, 0.45)
+        self.assertEqual(timbre.speed, 1.0)
         again = Timbre.from_dict(json.loads(json.dumps(timbre.to_dict())))
         self.assertEqual(again, timbre)
 

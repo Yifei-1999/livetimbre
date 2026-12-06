@@ -183,6 +183,7 @@
     </div>
     <div class="grow"></div>
     <div class="status" id="latency">算法延迟 —</div>
+    <button id="compact" class="ghost" type="button">置顶小窗</button>
     <button id="go" type="button">开始</button>
   </header>
   <p id="error"></p>
@@ -210,6 +211,11 @@
           <header><label for="formant">共振峰</label><output id="formant-out">1.00 ×</output></header>
           <input id="formant" type="range" min="0.5" max="2" step="0.01" value="1" />
           <p class="hint">女声、可爱往右，男声、大叔往左。它决定体型，不只是把声音加快。</p>
+        </div>
+        <div class="slider">
+          <header><label for="speed">语速</label><output id="speed-out">1.00×</output></header>
+          <input id="speed" type="range" min="0.8" max="1.25" step="0.01" value="1" />
+          <p class="hint">和音高分开。1 是原速。直播里最多再借用 200 毫秒：放慢会先变慢，预算用完就回到原速；加快只有缓冲里已经有声音时才听得到。</p>
         </div>
         <div class="slider">
           <header><label for="edge">夸张</label><output id="edge-out">0%</output></header>
@@ -254,6 +260,8 @@
         <select id="monitor-device"></select>
         <p class="hint">耳返默认开着。关掉后只把声音送去推流麦。Ctrl+Alt+1 到 9 在别的软件前面也能切音色。</p>
         <p class="hint">部分竞技游戏和直播平台限制变声。开播前先看那一边的规则，避免账号受影响。</p>
+        <button id="measure" class="ghost" type="button">测量嘴到耳</button>
+        <p class="hint">会从耳返设备放一声很短的测试音，麦克风收回来后就关掉。直播进行中不能测。</p>
         <div class="meter"><div class="meter-label">输入 <b id="in-db">—</b></div><div class="meter-bar"><i id="in-meter"></i></div></div>
         <div class="meter"><div class="meter-label">输出 <b id="out-db">—</b></div><div class="meter-bar"><i id="out-meter"></i></div></div>
         <label class="file">
@@ -297,6 +305,7 @@
         mix: Number($("mix").value),
         room: Number($("room").value),
         edge: Number($("edge").value),
+        speed: Number($("speed").value),
         note: $("note").value,
       };
     }
@@ -317,6 +326,7 @@
       $("mix-out").textContent = `${Math.round(Number($("mix").value) * 100)}%`;
       $("room-out").textContent = `${Math.round(Number($("room").value) * 100)}%`;
       $("edge-out").textContent = `${Math.round(Number($("edge").value) * 100)}%`;
+      $("speed-out").textContent = `${Number($("speed").value).toFixed(2)}×`;
     }
 
     function applyTimbre(timbre, source) {
@@ -329,6 +339,7 @@
       $("mix").value = timbre.mix;
       $("room").value = timbre.room;
       $("edge").value = timbre.edge || 0;
+      $("speed").value = timbre.speed || 1;
       $("note").value = timbre.note || "";
       paintOutputs();
       for (const button of document.querySelectorAll(".preset")) {
@@ -430,6 +441,15 @@
         running = levels.running;
         $("go").textContent = running ? "停止" : "开始";
         $("go").classList.toggle("live", running);
+        const editing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement && document.activeElement.tagName);
+        if (!editing && levels.timbre && levels.timbre !== activeName) {
+          const preset = presets.find((item) => item.name === levels.timbre);
+          if (preset) applyTimbre(preset, preset.source);
+        }
+        if (document.activeElement !== $("monitor-enabled") && typeof levels.monitorEnabled === "boolean") {
+          $("monitor-enabled").checked = levels.monitorEnabled;
+          $("monitor-device").disabled = !levels.monitorEnabled;
+        }
       } catch (error) {
         showError(error.message);
       }
@@ -461,12 +481,53 @@
       await refreshLevels();
     }
 
-    for (const id of ["pitch", "formant", "edge", "presence", "gate", "mix", "room", "note", "timbre-name"]) {
+    for (const id of ["pitch", "formant", "speed", "edge", "presence", "gate", "mix", "room", "note", "timbre-name"]) {
       $(id).addEventListener("input", scheduleAudition);
     }
 
-    $("monitor-enabled").addEventListener("change", () => {
+    $("monitor-enabled").addEventListener("change", async () => {
       $("monitor-device").disabled = !$("monitor-enabled").checked;
+      try {
+        await api("/api/monitor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: $("monitor-enabled").checked }),
+        });
+      } catch (error) {
+        showError(error.message);
+      }
+    });
+
+    $("measure").addEventListener("click", async () => {
+      $("measure").disabled = true;
+      try {
+        const result = await api("/api/measure", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            inputDevice: deviceValue("input-device"),
+            outputDevice: deviceValue("output-device"),
+            monitorDevice: deviceValue("monitor-device"),
+            monitorEnabled: $("monitor-enabled").checked,
+          }),
+        });
+        showError("");
+        $("route").textContent = result.detail || "";
+      } catch (error) {
+        showError(error.message);
+      } finally {
+        $("measure").disabled = false;
+      }
+    });
+
+    $("compact").addEventListener("click", async () => {
+      try {
+        const opened = await api("/api/compact", { method: "POST" });
+        showError("");
+        $("route").textContent = opened.message || "";
+      } catch (error) {
+        showError(error.message);
+      }
     });
 
     $("go").addEventListener("click", async () => {

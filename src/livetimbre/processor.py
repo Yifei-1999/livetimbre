@@ -16,6 +16,11 @@ SAMPLE_RATE = 48000
 BLOCK_SIZE = 512
 FFT_SIZE = 1024
 HOP = 256
+SPEED_MIN = 0.8
+SPEED_MAX = 1.25
+# Live capture and playback stay the same length, so a speed other than 1
+# can only run until this much extra audio has piled up.
+SPEED_DELAY_CAP_SECONDS = 0.2
 
 
 class PhaseVocoder:
@@ -101,6 +106,21 @@ class PhaseVocoder:
         self._synth_phase += (2.0 * np.pi * deviation / overlap) + bins * expected
         self._synth_phase = np.angle(np.exp(1j * self._synth_phase))
         return syn_magn * np.exp(1j * self._synth_phase)
+
+    def stretch(self, samples: np.ndarray, output_length: int, semitones: float, formant: float) -> np.ndarray:
+        incoming = np.asarray(samples, dtype=np.float64).reshape(-1)
+        if output_length <= 0:
+            return np.zeros(0, dtype=np.float64)
+        if incoming.size == output_length:
+            return self.process(incoming, semitones, formant)
+        # Resample moves pitch by the same ratio. Shift it back so the speed stays off the pitch knob.
+        speed = incoming.size / float(output_length)
+        positions = np.linspace(0.0, max(incoming.size - 1, 0), output_length)
+        source = np.arange(max(incoming.size, 1), dtype=np.float64)
+        resampled = np.interp(positions, source, incoming if incoming.size else np.zeros(1))
+        compensation = -12.0 * float(np.log2(speed)) if speed > 0 else 0.0
+        pitched = self.process(resampled, semitones + compensation, formant)
+        return _match_length(pitched, output_length)
 
 
 class NoiseGate:
@@ -215,6 +235,42 @@ class DelayLine:
         return joined[: samples.shape[0]]
 
 
+class RateQueue:
+    """Feed a time stretch from a live mic without letting the delay grow forever."""
+
+    def __init__(self, sample_rate: int):
+        self.sample_rate = sample_rate
+        self.cap = int(sample_rate * SPEED_DELAY_CAP_SECONDS)
+        self.pending = np.zeros(0, dtype=np.float64)
+        self.actual = 1.0
+
+    def reset(self) -> None:
+        self.pending = np.zeros(0, dtype=np.float64)
+        self.actual = 1.0
+
+    def take(self, block: np.ndarray, speed: float) -> np.ndarray:
+        speed = float(np.clip(speed, SPEED_MIN, SPEED_MAX))
+        out_len = int(block.shape[0])
+        if out_len == 0:
+            self.actual = 1.0
+            return block
+        if abs(speed - 1.0) < 0.005:
+            self.pending = np.zeros(0, dtype=np.float64)
+            self.actual = 1.0
+            return block
+        self.pending = np.concatenate((self.pending, np.asarray(block, dtype=np.float64).reshape(-1)))
+        requested = max(1, int(round(out_len * speed)))
+        if self.pending.size - out_len > self.cap:
+            overflow = self.pending.size - out_len - self.cap
+            self.pending = self.pending[overflow:]
+            requested = out_len
+        requested = min(requested, int(self.pending.size))
+        chunk = self.pending[:requested].copy()
+        self.pending = self.pending[requested:]
+        self.actual = requested / float(out_len)
+        return chunk
+
+
 class VoiceProcessor:
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         self.sample_rate = sample_rate
@@ -222,6 +278,7 @@ class VoiceProcessor:
         self.gate = NoiseGate(sample_rate)
         self.eq = PeakingEQ(sample_rate)
         self.room = SmallRoom(sample_rate)
+        self._rate = RateQueue(sample_rate)
         self.delay_samples = self._measure_delay()
         self.dry_delay = DelayLine(self.delay_samples)
         self._pitch = 0.0
@@ -230,6 +287,15 @@ class VoiceProcessor:
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
+        self._speed = 1.0
+
+    @property
+    def actual_speed(self) -> float:
+        return self._rate.actual
+
+    @property
+    def speed_delay_samples(self) -> int:
+        return int(self._rate.pending.shape[0])
 
     def reset(self) -> None:
         self.vocoder.reset()
@@ -243,6 +309,8 @@ class VoiceProcessor:
         self._mix = 1.0
         self._room = 0.0
         self._edge = 0.0
+        self._speed = 1.0
+        self._rate.reset()
 
     def process(self, samples: np.ndarray, timbre: Timbre) -> np.ndarray:
         block = np.asarray(samples, dtype=np.float64).reshape(-1)
@@ -252,10 +320,12 @@ class VoiceProcessor:
         self._mix = _approach(self._mix, timbre.mix, 0.45)
         self._room = _approach(self._room, timbre.room, 0.45)
         self._edge = _approach(self._edge, timbre.edge, 0.45)
+        self._speed = _approach(self._speed, timbre.speed, 0.45)
 
         gated = self.gate.process(block, timbre.gate_db)
-        wet = self.vocoder.process(gated, self._pitch, self._formant)
-        wet = _match_length(wet, gated.shape[0])
+        chunk = self._rate.take(gated, self._speed)
+        wet = self.vocoder.stretch(chunk, block.shape[0], self._pitch, self._formant)
+        wet = _match_length(wet, block.shape[0])
         wet = self.eq.process(wet, self._presence)
         wet = _cartoon_edge(wet, self._edge)
         wet = self.room.process(wet, self._room)

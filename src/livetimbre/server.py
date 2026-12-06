@@ -8,14 +8,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from livetimbre.engine import AudioEngine
+from livetimbre.measure import measure_loopback
 from livetimbre.hotkeys import PresetHotkeys
 from livetimbre.models import ModelLibrary
 from livetimbre.presets import PresetStore, Timbre, load_settings, save_settings
 from livetimbre.processor import BLOCK_SIZE, SAMPLE_RATE
 from livetimbre.route import plan_route
 from livetimbre.wasapi import estimated_io_ms
+from livetimbre.window import open_compact
 
 UI_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
+COMPACT_PATH = Path(__file__).resolve().parent / "ui" / "compact.html"
 
 
 class AppServer:
@@ -42,6 +45,34 @@ class AppServer:
             self.hotkeys.stop()
             self.engine.stop()
             self.httpd.server_close()
+
+    def select_preset(self, name: str) -> dict:
+        try:
+            timbre = self.store.get(name)
+        except KeyError as exc:
+            raise ValueError("没有这个音色") from exc
+        self.engine.set_timbre(timbre)
+        self.settings["lastPreset"] = timbre.name
+        save_settings(self.settings)
+        return self.state()
+
+    def set_monitor_enabled(self, enabled: bool) -> dict:
+        self.monitor_enabled = enabled
+        self.settings["monitorEnabled"] = enabled
+        if self.engine.running:
+            if not enabled:
+                self.engine.set_monitor(None)
+            else:
+                chosen = {
+                    "inputDevice": self.engine.input_device,
+                    "outputDevice": self.engine.output_device,
+                    "monitorDevice": self.settings.get("monitorDevice"),
+                }
+                route = plan_route(self.engine.list_devices(), chosen, monitor_enabled=True)
+                self.engine.set_monitor(route["monitorDevice"])
+                self.settings["monitorDevice"] = self.engine.monitor_device
+        save_settings(self.settings)
+        return self.state()
 
     def _select_preset_index(self, index: int) -> None:
         presets = self.store.list_presets()
@@ -101,8 +132,9 @@ class AppServer:
 
             def _get(self) -> None:
                 parsed = urlparse(self.path)
-                if parsed.path in ("/", "/index.html"):
-                    body = UI_PATH.read_bytes()
+                if parsed.path in ("/", "/index.html", "/compact"):
+                    page = COMPACT_PATH if parsed.path == "/compact" else UI_PATH
+                    body = page.read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
@@ -120,7 +152,18 @@ class AppServer:
                     self._json(200, {"presets": app.store.list_presets()})
                     return
                 if parsed.path == "/api/levels":
-                    self._json(200, {"input": app.engine.input_rms, "output": app.engine.output_rms, "running": app.engine.running})
+                    self._json(
+                        200,
+                        {
+                            "input": app.engine.input_rms,
+                            "output": app.engine.output_rms,
+                            "running": app.engine.running,
+                            "timbre": app.engine.current_timbre().name,
+                            "monitorEnabled": app.monitor_enabled,
+                            "actualSpeed": round(app.engine.processor.actual_speed, 2),
+                            "speedDelayMs": round(app.engine.processor.speed_delay_samples / SAMPLE_RATE * 1000.0, 1),
+                        },
+                    )
                     return
                 if parsed.path == "/api/models":
                     self._json(200, {"models": app.library.list_models(), "voice": app.voice_state()})
@@ -137,6 +180,18 @@ class AppServer:
                 if parsed.path == "/api/stop":
                     app.engine.stop()
                     self._json(200, app.state())
+                    return
+                if parsed.path == "/api/compact":
+                    self._json(200, open_compact(app.port))
+                    return
+                if parsed.path == "/api/preset":
+                    self._json(200, app.select_preset(str(payload.get("name", ""))))
+                    return
+                if parsed.path == "/api/monitor":
+                    self._json(200, app.set_monitor_enabled(bool(payload.get("enabled", True))))
+                    return
+                if parsed.path == "/api/measure":
+                    self._json(200, app.measure_from(payload))
                     return
                 if parsed.path == "/api/models":
                     added = app.library.add(str(payload.get("path", "")))
@@ -181,6 +236,26 @@ class AppServer:
                 self.wfile.write(body)
 
         return Handler
+
+    def measure_from(self, payload: dict) -> dict:
+        if self.engine.running:
+            raise ValueError("先停止直播，再测量嘴到耳")
+        if "monitorEnabled" in payload:
+            self.monitor_enabled = bool(payload["monitorEnabled"])
+        route = self._route()
+        listen = _device(payload["inputDevice"]) if "inputDevice" in payload else route["inputDevice"]
+        if self.monitor_enabled and "monitorDevice" in payload:
+            play = _device(payload["monitorDevice"])
+        elif self.monitor_enabled:
+            play = route["monitorDevice"]
+        elif "outputDevice" in payload:
+            play = _device(payload["outputDevice"])
+        else:
+            play = route["outputDevice"]
+        algorithm_ms = self.engine.processor.delay_samples / SAMPLE_RATE * 1000.0
+        result = measure_loopback(listen, play, algorithm_ms)
+        self.last_measure = result
+        return result
 
     def start_from(self, payload: dict) -> None:
         if self.voice_mode == "model":

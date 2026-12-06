@@ -31,8 +31,11 @@
   "outputDevice": null,
   "monitorDevice": null,
   "sampleRate": 48000,
-  "latencyMs": 16.0,
-  "bufferMs": 21.3,
+  "dsp": "rust",
+  "latencyMs": 40.0,
+  "bufferMs": 10.7,
+  "ioLatencyMs": 44.0,
+  "hostapi": "WASAPI",
   "levels": { "input": 0.0, "output": 0.0 }
 }
 ```
@@ -72,7 +75,7 @@
       "inputs": 2,
       "outputs": 0,
       "defaultSampleRate": 48000,
-      "hostapi": "WinMM",
+      "hostapi": "WASAPI",
       "defaultInput": false,
       "defaultOutput": false
     }
@@ -80,7 +83,7 @@
 }
 ```
 
-输入设备的 `id` 从 0 起。输出设备的 `id` 是 `10000 + waveOut 序号`。名字最长 31 个字符，这是 Windows 波形接口的上限。页面用 `inputs` / `outputs` 决定一张设备进哪个下拉框。
+输入设备的 `id` 从 0 起。输出设备的 `id` 是 `10000 + 枚举序号`，默认输出排在最前。名字是 WASAPI 端点全名。页面用 `inputs` / `outputs` 决定一张设备进哪个下拉框。
 
 ## GET /api/presets
 
@@ -95,14 +98,14 @@
 供电平条轮询，大约每 120 ms 一次。
 
 ```json
-{ "input": 0.01, "output": 0.02, "running": true }
+{ "input": 0.01, "output": 0.02, "running": true, "timbre": "原声", "monitorEnabled": true, "actualSpeed": 1.0, "speedDelayMs": 0.0 }
 ```
 
 数值是最近一块的 RMS，线性幅度，不是 dB。静音时接近 0。
 
 ## POST /api/start
 
-打开采集和播放。已经在跑时会先停再开。成功和失败都尽量在响应里给出状态；打开设备失败时 HTTP 500，正文 `error` 为波形接口的说明。成功后把设备写进 `settings.json`。
+打开采集和播放。已经在跑时会先停再开。成功和失败都尽量在响应里给出状态；打开设备失败时 HTTP 500，正文 `error` 为 WASAPI 的说明。成功后把设备写进 `settings.json`。
 
 ```json
 {
@@ -115,6 +118,46 @@
 缺省字段沿用上次保存的值。`null` 或 `""` 表示系统默认。监听和输出是同一个 id 时不另开一路。
 
 响应体与 `GET /api/state` 相同。
+
+## GET /compact
+
+直播用的小页面。显示当前音色，并提供预设、耳返、开始和停止。
+
+## POST /api/compact
+
+打开小窗并把它置顶。没有请求体。
+
+```json
+{ "message": "小窗已置顶。直播时可以留在画面上。", "topmost": true }
+```
+
+## POST /api/preset
+
+按名字切换已有预设，并记住 `lastPreset`。
+
+```json
+{ "name": "女声" }
+```
+
+响应体与 `GET /api/state` 相同。
+
+## POST /api/monitor
+
+直播过程中开关耳返。`enabled` 为 false 时关掉监听那一路，推流输出保持不动。
+
+```json
+{ "enabled": false }
+```
+
+## POST /api/measure
+
+直播没在跑时，从耳返设备放一段约 60 ms 的测试音，再用麦克风对齐。测完就关掉设备。正在直播时返回 400。
+
+```json
+{ "inputDevice": 0, "monitorDevice": 10000, "monitorEnabled": true }
+```
+
+听到时返回 `heard: true`、`mouthToEarMs`、`loopMs`、`algorithmMs` 和一句 `detail`。麦克风没收回来时 `heard` 为 false。
 
 ## POST /api/stop
 

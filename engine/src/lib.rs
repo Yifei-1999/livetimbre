@@ -77,15 +77,15 @@ impl Stretch {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        let frames = input.len().min(output.len());
         unsafe {
             // The C wrapper takes a mutable pointer but only reads the input.
+            // Different lengths are the time stretch: more input than output is faster speech.
             stretch::signalsmith_stretch_process(
                 self.inner,
                 input.as_ptr() as *mut f32,
-                frames,
+                input.len(),
                 output.as_mut_ptr(),
-                frames,
+                output.len(),
             );
         }
     }
@@ -127,9 +127,13 @@ impl Voice {
     /// `formant` is a ratio. `1.0` keeps the original vocal-tract size while pitch moves.
     pub fn process(&mut self, input: &[f32], output: &mut [f32], semitones: f32, formant: f32) {
         let frames = input.len().min(output.len());
+        self.process_stretch(&input[..frames], &mut output[..frames], semitones, formant);
+    }
+
+    /// `input` longer than `output` speaks faster. Pitch and formant stay on their own knobs.
+    pub fn process_stretch(&mut self, input: &[f32], output: &mut [f32], semitones: f32, formant: f32) {
         self.apply(semitones, formant);
-        self.stretch
-            .process(&input[..frames], &mut output[..frames]);
+        self.stretch.process(input, output);
     }
 
     fn apply(&mut self, semitones: f32, formant: f32) {
@@ -185,15 +189,28 @@ pub unsafe extern "C" fn lt_process(
     semitones: c_float,
     formant: c_float,
 ) {
+    lt_process_stretch(voice, input, frames, output, frames, semitones, formant);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lt_process_stretch(
+    voice: *mut Voice,
+    input: *const c_float,
+    input_frames: usize,
+    output: *mut c_float,
+    output_frames: usize,
+    semitones: c_float,
+    formant: c_float,
+) {
     let Some(voice) = voice.as_mut() else {
         return;
     };
-    if input.is_null() || output.is_null() || frames == 0 {
+    if input.is_null() || output.is_null() || input_frames == 0 || output_frames == 0 {
         return;
     }
-    let input = std::slice::from_raw_parts(input, frames);
-    let output = std::slice::from_raw_parts_mut(output, frames);
-    voice.process(input, output, semitones, formant);
+    let input = std::slice::from_raw_parts(input, input_frames);
+    let output = std::slice::from_raw_parts_mut(output, output_frames);
+    voice.process_stretch(input, output, semitones, formant);
 }
 
 #[cfg(test)]
@@ -255,6 +272,24 @@ mod tests {
         assert!(
             up > stay * 2.0,
             "expected energy near 440 Hz, up={up:.3} stay={stay:.3}"
+        );
+    }
+
+    #[test]
+    fn faster_speech_keeps_the_original_pitch() {
+        let sample_rate = 48_000.0;
+        let mut voice = Voice::new(sample_rate as u32);
+        let input = stack(220.0, 1.5, sample_rate);
+        let output_len = (input.len() as f32 / 1.25) as usize;
+        let mut output = vec![0.0; output_len];
+        voice.process_stretch(&input, &mut output, 0.0, 1.0);
+        let skip = voice.latency_frames().saturating_add(sample_rate as usize / 5);
+        let heard = &output[skip.min(output.len().saturating_sub(1))..];
+        let stay = tone_energy(heard, 220.0, sample_rate);
+        let sped = tone_energy(heard, 275.0, sample_rate);
+        assert!(
+            stay > sped,
+            "speed changed the pitch, stay={stay:.3} sped={sped:.3}"
         );
     }
 

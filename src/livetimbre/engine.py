@@ -100,6 +100,8 @@ class AudioEngine:
                 continue
             with self._lock:
                 timbre = self.timbre
+                output = self._output
+                monitor = self._monitor
             self.input_rms = _rms(block)
             try:
                 processed = self.processor.process(block, timbre)
@@ -109,10 +111,24 @@ class AudioEngine:
             if processed.shape[0] != self.block_size:
                 processed = _fit(processed, self.block_size)
             self.output_rms = _rms(processed)
-            if self._output is not None:
-                self._output.write(processed)
-            if self._monitor is not None:
-                self._monitor.write(processed)
+            if output is not None:
+                output.write(processed)
+            if monitor is not None:
+                monitor.write(processed)
+
+    def set_monitor(self, monitor_device: int | None) -> None:
+        with self._lock:
+            previous = self._monitor
+            self._monitor = None
+            self.monitor_device = monitor_device
+        if previous is not None:
+            previous.stop()
+        if not self.running or monitor_device is None or monitor_device == self.output_device:
+            return
+        opened = wasapi.WasapiOutput(monitor_device, self.sample_rate, self.block_size)
+        opened.start()
+        with self._lock:
+            self._monitor = opened
 
 
 def _rms(samples: np.ndarray) -> float:

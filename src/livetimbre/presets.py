@@ -25,6 +25,7 @@ class Timbre:
     mix: float = 1.0
     room: float = 0.0
     edge: float = 0.0
+    speed: float = 1.0
     note: str = ""
 
     def clamp(self) -> Timbre:
@@ -38,6 +39,7 @@ class Timbre:
             mix=_clamp(self.mix, 0.0, 1.0),
             room=_clamp(self.room, 0.0, 0.45),
             edge=_clamp(self.edge, 0.0, 1.0),
+            speed=_clamp(self.speed, 0.8, 1.25),
             note=str(self.note)[:200],
         )
 
@@ -51,6 +53,7 @@ class Timbre:
             "mix": self.mix,
             "room": self.room,
             "edge": self.edge,
+            "speed": self.speed,
             "note": self.note,
         }
 
@@ -71,6 +74,7 @@ class Timbre:
             mix=float(data.get("mix", 1.0)),
             room=float(data.get("room", data.get("reverbMix", 0.0))),
             edge=float(data.get("edge", 0.0)),
+            speed=float(data.get("speed", 1.0)),
             note=str(data.get("note", "")),
         ).clamp()
 

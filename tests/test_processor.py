@@ -91,6 +91,17 @@ class ProcessorTests(unittest.TestCase):
         score = _correlation(source[:-lag].astype(np.float64), rendered[lag:].astype(np.float64))
         self.assertGreater(score, 0.85, msg=f"correlation {score:.3f}, delay {lag}")
 
+    def test_slower_speech_stays_inside_the_delay_budget(self):
+        processor = VoiceProcessor()
+        timbre = Timbre(name="慢", speed=0.8, gate_db=-80, mix=1)
+        block = np.zeros(512, dtype=np.float32)
+        for _ in range(500):
+            rendered = processor.process(block, timbre)
+            self.assertEqual(rendered.shape[0], 512)
+        self.assertLessEqual(processor.speed_delay_samples, int(SAMPLE_RATE * 0.2) + 512)
+        self.assertGreater(processor.actual_speed, 0.79)
+        self.assertLess(processor.actual_speed, 1.01)
+
     def test_gate_drops_quiet_noise(self):
         processor = VoiceProcessor()
         noise = (0.0004 * np.random.default_rng(0).standard_normal(SAMPLE_RATE)).astype(np.float32)

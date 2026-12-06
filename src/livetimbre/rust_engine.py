@@ -47,6 +47,25 @@ class RustStretch:
         )
         return output.astype(np.float64, copy=False)
 
+    def stretch(self, samples: np.ndarray, output_length: int, semitones: float, formant: float) -> np.ndarray:
+        block = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        output = np.empty(int(output_length), dtype=np.float32)
+        if block.size == 0 or output.size == 0:
+            return output.astype(np.float64, copy=False)
+        stretch = getattr(self._dll, "lt_process_stretch", None)
+        if stretch is None:
+            return self.process(block, semitones, formant)
+        stretch(
+            self.handle,
+            block.ctypes.data_as(POINTER(c_float)),
+            c_size_t(block.size),
+            output.ctypes.data_as(POINTER(c_float)),
+            c_size_t(output.size),
+            c_float(semitones),
+            c_float(formant),
+        )
+        return output.astype(np.float64, copy=False)
+
     def __del__(self) -> None:
         handle = getattr(self, "handle", None)
         dll = getattr(self, "_dll", None)
@@ -78,6 +97,18 @@ def _load() -> CDLL | None:
         c_float,
         c_float,
     ]
+    if hasattr(dll, "lt_process_stretch"):
+        dll.lt_process_stretch.argtypes = [
+            c_void_p,
+            POINTER(c_float),
+            c_size_t,
+            POINTER(c_float),
+            c_size_t,
+            c_float,
+            c_float,
+        ]
+    else:
+        dll.lt_process_stretch = None
     _DLL = dll
     _LOAD_ERROR = ""
     return dll
